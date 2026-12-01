@@ -92,6 +92,7 @@ pub(crate) mod tile_pages;
 pub mod keysheet;
 pub mod mgmt;
 pub mod mgmt_bom;
+mod bom_window;
 pub mod mgmt_fab;
 pub mod mgmt_plan;
 pub mod mgmt_plan_canvas;

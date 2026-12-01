@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "backplane-hub"
-version = "0.16.4"
+version = "0.16.6-nightly.20261130.1.bom.1"
 dependencies = [
  "aes-gcm",
  "anyhow",

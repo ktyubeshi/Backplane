@@ -12,7 +12,7 @@ pub enum Col { #[default] Refs, Qty, Value, Footprint, Mpn, Stock, Price, Class 
 pub const COLS: &[(Col, &str, &str)] = &[(Col::Refs, "refs", "Refs"), (Col::Qty, "qty", "Qty"), (Col::Value, "value", "Value"), (Col::Footprint, "footprint", "Footprint"), (Col::Mpn, "mpn", "MPN"), (Col::Stock, "stock", "Stock"), (Col::Price, "price", "Price"), (Col::Class, "class", "Class")]; // i18n-ok: ids; labels go through trs
 
 #[derive(Default)]
-pub struct Ui { pub scroll: ScrollHandle, pub sort: Col, pub desc: bool, pub filter: Option<Entity<Composer>>, pub sel: Option<String>,
+pub struct Ui { pub scroll: UniformListScrollHandle, pub sort: Col, pub desc: bool, pub filter: Option<Entity<Composer>>, pub sel: Option<String>,
     /// the selected line's fields (EDIT order), the line they hold, and what the last edit said (ok, words)
     pub fields: Vec<Entity<Composer>>, pub filled: String, pub filled_vals: Vec<String>,
     /// the alternatives asked for a line (its id, the hub's answer; Null while asked), and the filter over them
@@ -20,7 +20,7 @@ pub struct Ui { pub scroll: ScrollHandle, pub sort: Col, pub desc: bool, pub fil
     /// the last edit's answer (its field, old value and who takes it back), and whether the edit on its way is the panel's undo
     pub last: Option<Value>, pub undoing: bool, pub said: Option<(bool, String)>, pub sending: bool }
 /// The fields a line's editor has: (field, label, placeholder).
-pub const EDIT: &[(&str, &str, &str)] = &[("mpn", "MPN", "Manufacturer part number"), ("fab", "Fab PN", "The fab's part number"), ("value", "Value", "Value"), ("footprint", "Footprint", "Library:Footprint")]; // i18n-ok: field ids; labels go through trs
+pub const EDIT: &[(&str, &str, &str)] = &[("mpn", "MPN", "Manufacturer part number"), ("fab", "Fab PN", "The fab's part number"), ("value", "Value", "Value")]; // i18n-ok: field ids; labels go through trs
 
 fn s<'a>(l: &'a Value, k: &str) -> &'a str { l[k].as_str().unwrap_or("") }
 /// "Resistor_SMD:R_0603_1608Metric" as a line shows it: the footprint's name without its library.
@@ -278,12 +278,28 @@ pub fn select(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
     let d = app.screens.mgmt.data("bom");
     let Some(l) = d["lines"].as_array().into_iter().flatten().find(|l| l["id"] == id) else { return };
     let refs = l["refs"].clone();
+    select_refs(app, id, refs, false, cx);
+}
+pub(super) fn toggle_highlight(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    app.local.bom_highlight_on_selection = !app.local.bom_highlight_on_selection;
+    app.local.save();
+    cx.notify();
+}
+pub(super) fn highlight_label(follow: bool) -> String {
+    tf(if follow { "gpui.mgmt.bom.highlight.selection" } else { "gpui.mgmt.bom.highlight.double" }, &[])
+}
+pub(super) fn select_refs(app: &mut Backplane, id: &str, refs: Value, activated: bool, cx: &mut Context<Backplane>) {
     app.screens.mgmt.bom.sel = Some(id.to_string());
+    app.ui_epoch += 1;
+    if !activated && !app.local.bom_highlight_on_selection {
+        cx.notify();
+        return;
+    }
     let tid = crate::screens::attach::raw_id(app.data["thread"]["id"].as_str().unwrap_or("")).to_string();
     eprintln!("GPUI_LOG {}", json!({"event": "bom_select", "id": id, "refs": refs}));
     let _ = app.tx.try_send(Command::Rpc("editor.kicad.select".into(), Secret(json!({"thread": tid, "references": refs, "zoom": true, "quick": true})), "xsel"));
     if app.screens.kicad.is_none() { app.screens.xprobe.zoom = Some((String::new(), std::time::Instant::now())); }
-    app.ui_epoch += 1; cx.notify();
+    cx.notify();
 }
 /// The e2e harness's controls: a line each (`mgmt:bom:row:<id>`).
 pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
@@ -292,6 +308,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
 }
 /// The line's `field` set to `value` (the hub writes it: into the open KiCad as an undoable commit, else the saved schematic).
 pub fn edit(app: &mut Backplane, field: &str, value: &str, cx: &mut Context<Backplane>) {
+    if field != "dnp" && !EDIT.iter().any(|edit| edit.0 == field) { return }
     let d = app.screens.mgmt.data("bom");
     let Some(id) = app.screens.mgmt.bom.sel.clone() else { return };
     let Some(l) = d["lines"].as_array().into_iter().flatten().find(|l| l["id"] == id.as_str()).cloned() else { return };
@@ -383,7 +400,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     panel(app, d, app.screens.mgmt.peek()["side"] == "bottom", light, cx)
 }
 pub fn panel(app: &mut Backplane, d: &Value, bottom: bool, light: bool, cx: &mut Context<Backplane>) -> AnyElement {
-    let c = |n: &str| theme::color(light, n);
+    let c = move |n: &str| theme::color(light, n);
     if app.screens.mgmt.bom.filter.is_none() {
         let f = cx.new(|cx| Composer::with_context(cx, "AskInput"));
         f.update(cx, |i, _| i.set_placeholder(&trs("Filter")));
@@ -391,10 +408,10 @@ pub fn panel(app: &mut Backplane, d: &Value, bottom: bool, light: bool, cx: &mut
         app.screens.mgmt.bom.filter = Some(f);
     }
     if d.is_null() { return super::mgmt::panel_state(app, "bom", light, trs("Reading the schematic…"), true) }
-    let all: Vec<Value> = d["lines"].as_array().cloned().unwrap_or_default();
+    let all = d["lines"].as_array().map(Vec::as_slice).unwrap_or_default();
     let q = filter_text(app, cx);
     let (col, desc) = (app.screens.mgmt.bom.sort, app.screens.mgmt.bom.desc);
-    let rows: Vec<Value> = sorted(&all, col, desc).into_iter().filter(|l| matches(l, &q)).collect();
+    let rows: Vec<Value> = sorted(all, col, desc).into_iter().filter(|l| matches(l, &q)).collect();
     let started = all.iter().any(|l| !s(l, "mpn").is_empty() || !s(l, "fab").is_empty());
     let sel = app.screens.mgmt.bom.sel.clone();
     // the panel's top row, on the same band as the page's bar: what it holds, where from, and the filter
@@ -402,6 +419,8 @@ pub fn panel(app: &mut Backplane, d: &Value, bottom: bool, light: bool, cx: &mut
     // where stock and prices come from (the hub's words): one catalogue; other distributors by the agent's API keys
     let stock_note: Option<AnyElement> = d["stock_note"].as_str().filter(|t| !t.is_empty()).map(|t| div().flex_shrink_0().px_2().py(px(3.)).border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(10.)).text_color(c("faint")).child(trs(t)).into_any_element());
     let top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.))
+        .when(!app.screens.mgmt.digest.is_empty(), |row| row.child(super::bom_window::open_button(light, cx)))
+        .child(crate::ui::with_rect(div().id("bom-highlight-mode"), || "bom:highlight-mode".into()).cursor_pointer().border_1().border_color(c("line")).px_1().child(highlight_label(app.local.bom_highlight_on_selection)).on_click(cx.listener(|app, _, _, cx| toggle_highlight(app, cx))))
         .child(div().flex_shrink_0().text_color(c("dim")).child(summary))
         // where the lines come from, as a state: live from the open KiCad (its unsaved edits too), or the saved file
         .child({ let live = d["source"] == "kicad"; div().id("bom-source").flex_shrink_0().flex().items_center().gap_1().px(px(5.)).h(crate::scale::tpx(18.)).border_1().border_color(c(if live { "accent" } else { "line" }))
@@ -428,10 +447,14 @@ pub fn panel(app: &mut Backplane, d: &Value, bottom: bool, light: bool, cx: &mut
         head = head.child(cell(wd, right(k)).id(SharedString::from(format!("bom-h-{id}"))).cursor_pointer().hover(|s| s.text_color(c("text"))).child(format!("{}{mark}", trs(label)))
             .on_click(cx.listener(move |this, _, _, cx| { let (a, b) = press((this.screens.mgmt.bom.sort, this.screens.mgmt.bom.desc), k); this.screens.mgmt.bom.sort = a; this.screens.mgmt.bom.desc = b; cx.notify(); })));
     }
-    let mut list = div().id("bom-rows").track_scroll(&app.screens.mgmt.bom.scroll).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().text_size(crate::scale::tpx(12.));
+    let mut list = div().flex_1().min_h_0().flex().flex_col().text_size(crate::scale::tpx(12.));
     if rows.is_empty() { list = list.child(super::mgmt::panel_state(app, "bom", light, if all.is_empty() { trs("No parts.") } else { trs("No line matches the filter.") }, false)); }
-    for l in rows {
-        let id = s(&l, "id").to_string(); let dnp = l["dnp"] == true; let on = sel.as_deref() == Some(id.as_str());
+    let selected = sel.clone();
+    let scroll = app.screens.mgmt.bom.scroll.clone();
+    let body = uniform_list("bom-rows",rows.len(),cx.processor(move |_,range:std::ops::Range<usize>,_,cx| {
+        range.map(|i| {
+        let l=&rows[i];
+        let id = s(&l, "id").to_string(); let dnp = l["dnp"] == true; let on = selected.as_deref() == Some(id.as_str());
         let refs: Vec<String> = l["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let st = &l["stock"];
         let mut row = crate::ui::with_rect(div().id(SharedString::from(format!("bom-row-{id}"))), { let id = id.clone(); move || format!("mgmt:bom:row:{id}") })
@@ -461,14 +484,16 @@ pub fn panel(app: &mut Backplane, d: &Value, bottom: bool, light: bool, cx: &mut
             };
             row = row.child(el);
         }
-        list = list.child(row
-            .on_click({ let id = id.clone(); cx.listener(move |this, _, _, cx| select(this, &id, cx)) })
+        row
+            .on_click({ let id = id.clone(); let refs = l["refs"].clone(); cx.listener(move |this, e: &ClickEvent, _, cx| select_refs(this, &id, refs.clone(), e.click_count() == 2, cx)) })
             .on_mouse_down(MouseButton::Right, cx.listener({ let l = l.clone(); move |this, e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 let items = bom_row_menu_items(&l);
                 if !items.is_empty() { this.ctx_open(e.position, items, cx); }
-            } })));
-    }
+            } }))
+        }).collect::<Vec<_>>()
+    })).track_scroll(scroll).flex_1().min_h_0();
+    list = list.child(body);
     if d["more"].as_u64().unwrap_or(0) > 0 { list = list.child(div().p_2().text_color(c("faint")).child(tf("gpui.mgmt.bom.more", &[("n", d["more"].as_u64().unwrap_or(0).into())]))); }
     let editor = sel.as_ref().and_then(|id| all.iter().find(|l| s(l, "id") == id.as_str())).map(|l| line_editor(app, l, light, cx));
     // docked at the bottom the panel is short and wide: the line's editor sits beside the list instead of under it
@@ -482,7 +507,7 @@ pub fn panel(app: &mut Backplane, d: &Value, bottom: bool, light: bool, cx: &mut
 
 /// The selected line's editor, under the list: its fields (Enter writes one), DNP, and where the last edit went.
 fn line_editor(app: &mut Backplane, l: &Value, light: bool, cx: &mut Context<Backplane>) -> AnyElement {
-    let c = |n: &str| theme::color(light, n);
+    let c = move |n: &str| theme::color(light, n);
     if app.screens.mgmt.bom.fields.is_empty() {
         for (i, (_, _, ph)) in EDIT.iter().enumerate() {
             let f = cx.new(|cx| Composer::with_context(cx, "AskInput"));
@@ -523,6 +548,13 @@ fn line_editor(app: &mut Backplane, l: &Value, light: bool, cx: &mut Context<Bac
         rows = rows.child(div().flex().items_center().gap_2().child(div().w(crate::scale::tpx(64.)).flex_shrink_0().text_color(c("dim")).child(trs(label)))
             .child(div().flex_1().min_w_0().px_2().py(px(2.)).border_1().border_color(c("line")).bg(c("bg")).text_size(crate::scale::tpx(12.)).child(app.screens.mgmt.bom.fields[i].clone())));
     }
+    let footprint = s(l, "footprint").to_owned();
+    let hatch: Hsla = c("dim").into();
+    rows = rows.child(div().flex().items_center().gap_2().child(div().w(crate::scale::tpx(64.)).flex_shrink_0().text_color(c("dim")).child(trs("Footprint")))
+        .child(div().id("bom-readonly-footprint").flex_1().min_w_0().relative().px_2().py(px(2.)).border_1().border_color(c("line")).bg(c("bg"))
+            .child(div().absolute().inset_0().bg(pattern_slash(hatch.opacity(0.16), 1., 8.)))
+            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(12.)).child(footprint.clone()))
+            .tooltip(crate::keys::tip(&footprint, "", light))));
     let b = &app.screens.mgmt.bom;
     let note = if b.sending { Some(("dim", trs("Writing…"), false)) } else { edit_note(b.said.as_ref(), b.last.as_ref()) };
     rows = rows.children(note.map(|(tone, t, offer)| div().flex().items_center().gap_2().child(div().flex_1().min_w_0().text_color(c(tone)).child(t))
@@ -603,7 +635,7 @@ mod tests {
     }
     #[test] fn a_lines_edited_values() {
         let v = sample(); assert_eq!(edit_value(&v[3], "dnp"), "yes"); assert_eq!(edit_value(&v[0], "dnp"), "no"); assert_eq!(edit_value(&v[0], "mpn"), "GRM155"); assert_eq!(edit_value(&v[1], "fab"), "");
-        assert_eq!(EDIT.iter().map(|e| e.0).collect::<Vec<_>>(), ["mpn", "fab", "value", "footprint"]);
+        assert_eq!(EDIT.iter().map(|e| e.0).collect::<Vec<_>>(), ["mpn", "fab", "value"]);
     }
     #[test] fn stock_cells() {
         assert_eq!(money(1.2), "$1.20"); assert_eq!(money(0.5), "$0.50"); assert_eq!(money(0.0029), "$0.0029"); assert_eq!(money(0.01), "$0.01"); assert_eq!(money(0.012), "$0.012");

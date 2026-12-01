@@ -1,0 +1,12 @@
+[package]
+name = "backplane-spreadsheet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["view"]
+view = ["dep:gpui"]
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, optional = true }

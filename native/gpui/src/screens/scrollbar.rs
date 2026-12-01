@@ -38,20 +38,21 @@ pub fn page(offset: f32, viewport_h: f32, max_offset: f32, dir: i32) -> f32 {
 
 /// What scrolls: a list that draws only the rows on screen, or a plain scrolling element.
 #[derive(Clone)]
-pub enum Src { List(ListState), Handle(ScrollHandle) }
+pub enum Src { List(ListState), Handle(ScrollHandle), Horizontal(ScrollHandle) }
 
 impl Src {
     /// How far down it is scrolled (px, positive).
     fn offset(&self) -> f32 {
-        match self { Src::List(l) => -f32::from(l.scroll_px_offset_for_scrollbar().y), Src::Handle(h) => -f32::from(h.offset().y) }
+        match self { Src::List(l) => -f32::from(l.scroll_px_offset_for_scrollbar().y), Src::Horizontal(h) => -f32::from(h.offset().x), Src::Handle(h) => -f32::from(h.offset().y) }
     }
     fn max(&self) -> f32 {
-        match self { Src::List(l) => f32::from(l.max_offset_for_scrollbar().height), Src::Handle(h) => f32::from(h.max_offset().height) }
+        match self { Src::List(l) => f32::from(l.max_offset_for_scrollbar().height), Src::Horizontal(h) => f32::from(h.max_offset().width), Src::Handle(h) => f32::from(h.max_offset().height) }
     }
     /// Scroll to `o`. A bottom-aligned list given its end follows the newest rows again; anywhere above it stops following, as the wheel does.
     fn set(&self, o: f32) {
         match self {
             Src::List(l) => l.set_offset_from_scrollbar(point(px(0.), px(-o))),
+            Src::Horizontal(h) => h.set_offset(point(px(-o), h.offset().y)),
             Src::Handle(h) => { let x = h.offset().x; h.set_offset(point(x, px(-o.clamp(0., f32::from(h.max_offset().height))))) }
         }
     }
@@ -76,29 +77,35 @@ pub fn bar(key: &'static str, src: Src, light: bool) -> AnyElement {
     let colour = |name: &str| crate::theme::color(light, name);
     let (idle, hot, held) = (colour("line"), colour("dim"), colour("accent"));
     let probe = src.clone();
-    div().absolute().top_0().bottom_0().right_0().w(px(STRIP)).child(canvas(
+    let horizontal = matches!(src, Src::Horizontal(_));
+    let coord = move |p: gpui::Point<Pixels>| if horizontal { p.x } else { p.y };
+    let length = move |b: Bounds<Pixels>| f32::from(if horizontal { b.size.width } else { b.size.height });
+    let track = div().absolute().bottom_0().right_0();
+    (if horizontal { track.left_0().h(px(STRIP)) } else { track.top_0().w(px(STRIP)) }).child(canvas(
         move |b: Bounds<Pixels>, window, _| {
-            let shown = thumb(f32::from(b.size.height), probe.max(), probe.offset()).is_some() || dragging(key);
+            let shown = thumb(length(b), probe.max(), probe.offset()).is_some() || dragging(key);
             shown.then(|| window.insert_hitbox(b, HitboxBehavior::BlockMouseExceptScroll))
         },
         move |b, hitbox, window, _| {
             let Some(hitbox) = hitbox else { return };
-            let track_h = f32::from(b.size.height);
+            let track_h = length(b);
             let (max, off) = (src.max(), src.offset());
             let Some((top, h)) = thumb(track_h, max, off) else { return };
             let held_now = dragging(key);
             let hovered = hitbox.is_hovered(window);
             let fill = if held_now { held } else if hovered { hot } else { idle };
             let x = b.origin.x + b.size.width - px(WIDTH);
-            window.paint_quad(gpui::fill(Bounds::new(point(x, b.origin.y + px(top)), gpui::size(px(WIDTH), px(h))), fill));
+            let bounds = if horizontal { Bounds::new(point(b.origin.x + px(top), b.bottom() - px(WIDTH)), gpui::size(px(h), px(WIDTH))) }
+                else { Bounds::new(point(x, b.origin.y + px(top)), gpui::size(px(WIDTH), px(h))) };
+            window.paint_quad(gpui::fill(bounds, fill));
             window.set_cursor_style(CursorStyle::Arrow, &hitbox);
-            let y0 = f32::from(b.origin.y);
+            let y0 = f32::from(coord(b.origin));
             // press: on the thumb it is taken; above or below it, a page that way
             let (s, hb) = (src.clone(), hitbox.clone());
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || e.button != MouseButton::Left || !hb.is_hovered(window) { return }
                 cx.stop_propagation();
-                let y = f32::from(e.position.y) - y0;
+                let y = f32::from(coord(e.position)) - y0;
                 if y >= top && y <= top + h {
                     end_drag();
                     s.dragging(true);
@@ -122,7 +129,7 @@ pub fn bar(key: &'static str, src: Src, light: bool) -> AnyElement {
                     if phase != DispatchPhase::Capture { return }
                     let Some(grab) = DRAG.with(|d| d.borrow().as_ref().filter(|d| d.key == key).map(|d| d.grab)) else { return };
                     cx.stop_propagation();
-                    let o = offset_for_thumb_top(track_h, max, f32::from(e.position.y) - y0 - grab);
+                    let o = offset_for_thumb_top(track_h, max, f32::from(coord(e.position)) - y0 - grab);
                     if (o - s.offset()).abs() >= 0.5 { s.set(o); window.refresh(); }
                 });
             }

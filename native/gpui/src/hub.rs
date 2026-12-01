@@ -652,7 +652,7 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                     // the one-time notice that the hub no longer pushes on its own (#1171), if it offers it
                     let id=rpc_id();v.rpcs.insert(id,"gpnotice");sink.send(Message::Binary(wire::encode(&json!({"id":id,"m":"gitpush.notice","p":{}})).into())).await?;},
                 "reply"=>{
-                    let id=x["id"].as_u64().unwrap_or(0);
+                    let id=x["id"].as_u64().or_else(|| x["id"].as_str()?.parse().ok()).unwrap_or(0);
                     if let Some(mut target) = dock_probes.remove(&id) {
                         if x["ok"] == true {
                             target["result"] = x["result"].clone();
@@ -781,7 +781,7 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                     }
                 },
                 "view.control"=>{
-                    let id=x["id"].as_u64().unwrap_or(0);let part=x["part"].as_u64().unwrap_or(u64::MAX);let text=x["text"].as_str().unwrap_or("");
+                    let id=x["id"].as_u64().or_else(|| x["id"].as_str()?.parse().ok()).unwrap_or(0);let part=x["part"].as_u64().unwrap_or(u64::MAX);let text=x["text"].as_str().unwrap_or("");
                     if !v.pending.contains_key(&id)||text.len()>32768 {continue;}
                     if !v.controls.contains_key(&id) {if part!=0||v.controls.len()>=MAX_CONTROLS{continue;}v.controls.insert(id,Control::default());}
                     let c=v.controls.get_mut(&id).unwrap();

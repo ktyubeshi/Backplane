@@ -35,6 +35,8 @@ pub struct Mgmt {
     panel_placeholder: Option<(&'static str, String)>,
     /// every `mgmt.*` info the hub published, by key (JSON values)
     pub infos: HashMap<String, Value>,
+    pub(super) info_revision: u64,
+    pub(super) connection_epoch: u64,
     /// the project shown and its digest (from `mgmt.watch`'s answer); the project last asked about and its request tag
     pub project: String, pub digest: String, asked: String, watch_tag: u64,
     /// the state a press asked for, until the hub's says the same (at most 2 s)
@@ -47,6 +49,7 @@ pub struct Mgmt {
     pub panel_w: f32,
     pub checks: super::mgmt_checks::State,
     pub bom: super::mgmt_bom::Ui,
+    pub(super) bom_windows: HashMap<String, WindowHandle<super::bom_window::BomWindow>>,
     pub life: super::mgmt_life::Ui,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
@@ -104,11 +107,15 @@ pub fn badge(data: &Value) -> Option<(String, &'static str)> {
 }
 
 impl Mgmt {
+    pub(crate) fn reconnected(&mut self) {
+        self.asked.clear();
+        self.connection_epoch += 1;
+    }
     pub fn info(&mut self, key: &str, text: &str) -> bool {
-        if text.is_empty() { return self.infos.remove(key).is_some() }
+        if text.is_empty() { let changed = self.infos.remove(key).is_some(); if changed { self.info_revision += 1; } return changed }
         let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         if self.infos.get(key) == Some(&v) { return false }
-        self.infos.insert(key.to_string(), v); true
+        self.info_revision += 1; self.infos.insert(key.to_string(), v); true
     }
     /// The hub's state for the shown project (Null until it answered).
     pub fn hub_state(&self) -> Value { self.infos.get(&format!("mgmt.state.{}", self.digest)).cloned().unwrap_or(Value::Null) }
@@ -122,7 +129,10 @@ impl Mgmt {
         if let Some((want, at)) = &self.pending { if !caught_up(&hub, want) && at.elapsed() < Duration::from_secs(2) { return want.clone() } }
         self.pending = None; hub
     }
-    pub fn data(&self, id: &str) -> Value { self.infos.get(&format!("mgmt.{id}.{}", self.digest)).cloned().unwrap_or(Value::Null) }
+    pub fn data(&self, id: &str) -> Value { self.data_for(id, &self.digest).clone() }
+    pub(super) fn data_for(&self, id: &str, digest: &str) -> &Value {
+        self.infos.get(&format!("mgmt.{id}.{digest}")).unwrap_or(&Value::Null)
+    }
     /// Apply a `mgmt.watch` reply only if its tag matches the latest request (drops stale replies from earlier board switches).
     pub fn apply_watch_reply(&mut self, id: u64, reply: &Value) -> bool {
         if self.watch_tag == 0 || id != self.watch_tag { return false }
@@ -131,6 +141,7 @@ impl Mgmt {
         if let Some(d) = r["digest"].as_str() { self.digest = d.to_string(); self.project = r["project"].as_str().unwrap_or(&self.asked).to_string(); }
         if let (Some(d), true) = (r["digest"].as_str(), r["state"].is_object()) { self.infos.entry(format!("mgmt.state.{d}")).or_insert(r["state"].clone()); }
         if let (Some(d), Some(data)) = (r["digest"].as_str(), r["data"].as_object()) { for (id, v) in data { self.infos.entry(format!("mgmt.{id}.{d}")).or_insert(v.clone()); } }
+        self.info_revision += 1;
         true
     }
 }
@@ -146,6 +157,7 @@ fn want(app: &mut Backplane, project: &str) {
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).
 pub fn answered(app: &mut Backplane, id: u64, reply: &Value, cx: &mut Context<Backplane>) -> bool {
+    if super::bom_window::paste_answered(app, id, reply, cx) { return true }
     if id == super::mgmt_bom::EDIT_TAG { super::mgmt_bom::edited(app, reply, cx); return true }
     if id == super::mgmt_life::PART_TAG { super::mgmt_life::answered(app, reply, cx); return true }
     if id == super::mgmt_bom::ALTS_TAG { super::mgmt_bom::alts_answered(app, reply, cx); return true }

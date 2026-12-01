@@ -60,7 +60,7 @@ pub fn data(ps: &[bom::Part], source: &str, at: u64, boards: u64, quote: &dyn Fn
         if let Some(p) = st["price"].as_f64() { priced += 1; cost += p * qty as f64; }
         l["key"] = json!(k); l["stock"] = st;
     }
-    let more = ls.len().saturating_sub(MAX_LINES); ls.truncate(MAX_LINES);
+    let more = ls.len().saturating_sub(MAX_LINES);
     let n = miss + out;
     json!({"badge": {"n": n, "tone": if out > 0 { "bad" } else if n > 0 { "warn" } else { "" }}, "source": source, "at": at, "parts": ps.len(), "lines": ls,
         "missing_mpn": miss, "out": out, "checking": checking, "dnp": dnp, "more": more, "boards": boards.max(1), "lookups": looked, "priced": priced, "paused": checking > 0 && parts::paused(), "cost": (cost * 10000.0).round() / 10000.0, "stock_note": STOCK_NOTE})
@@ -141,7 +141,7 @@ pub async fn live_parts(pro: &str) -> Option<Vec<bom::Part>> {
 pub fn project_name(pro: &str) -> String { std::path::Path::new(pro).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
 fn stamps(paths: &[String]) -> Vec<String> { paths.iter().map(|p| format!("{:?}", watch::stamp(p))).collect() }
 
-struct Watched { sch: String, seen: Instant, paths: Vec<String>, stamps: Vec<String>, last: Value, ps: Vec<bom::Part>, source: String }
+struct Watched { overflow: Vec<Value>, revision: u64, sch: String, seen: Instant, paths: Vec<String>, stamps: Vec<String>, last: Value, ps: Vec<bom::Part>, source: String }
 static W: OnceLock<Mutex<HashMap<String, Watched>>> = OnceLock::new();
 fn w() -> &'static Mutex<HashMap<String, Watched>> { W.get_or_init(Default::default) }
 static HUB: Mutex<Option<Weak<Hub>>> = Mutex::new(None);
@@ -179,18 +179,33 @@ pub async fn publish(hub: &Arc<Hub>, pro: &str) {
     let Some((ps, source)) = w().lock().unwrap().get(pro).map(|x| (x.ps.clone(), x.source.clone())) else { return };
     let (p2, boards) = (pro.to_string(), { let p = pro.to_string(); tokio::task::spawn_blocking(move || boards_of(&p)).await.unwrap_or(1) });
     let mut d = data(&ps, &source, 0, boards, &|k| parts::quote(k));
+
     let keys: Vec<String> = d["lines"].as_array().into_iter().flatten().filter_map(|l| l["key"].as_str().map(str::to_string)).collect();
     parts::want(&keys);
     // each line's lifecycle and library class with when they were checked (the design review reads them here, never the parts search)
     let home = hub.cfg.home.clone(); let ks = keys.clone();
     let hist: HashMap<String, Vec<Value>> = tokio::task::spawn_blocking(move || ks.into_iter().map(|k| { let v = super::parthist::read(&home, &k); (k, v) }).collect()).await.unwrap_or_default();
     if let Some(ls) = d["lines"].as_array_mut() { for l in ls.iter_mut() { annotate(l, &hist) } }
-    let same = { let mut m = w().lock().unwrap(); match m.get_mut(&p2) { Some(x) => { let same = x.last == d; x.last = d.clone(); same } None => true } };
+    // Leave room for the summary and project path in the 64 KiB info broadcast.
+    let mut bytes = 0;
+    let lines = d["lines"].as_array_mut().unwrap();
+    let prefix = lines.iter().take(MAX_LINES).take_while(|line| { bytes += line.to_string().len() + 1; bytes <= 52 * 1024 }).count();
+    let overflow = lines.split_off(prefix);
+    d["more"] = json!(overflow.len());
+    let same = { let mut m = w().lock().unwrap(); match m.get_mut(&p2) { Some(x) => { let same = x.last == d && x.overflow == overflow; if !same { x.revision += 1; x.overflow = overflow; x.last = d.clone(); } if !x.overflow.is_empty() { d["revision"] = json!(x.revision); } same } None => true } };
     // the lifecycle panel follows each BOM read and each stock answer (its history moved), even when the BOM's own data did not
     super::lifepanel::publish(hub, pro, &d, &hist).await;
     if same && hub.info_now()[mgmt::data_key("bom", pro)].is_string() { return }
     d["at"] = json!(super::ipc::now_s());
     mgmt::publish(hub, "bom", pro, d).await;
+}
+
+/// Additional rows of the same published snapshot, only requested by the detail view.
+pub fn detail_page(project: &str, revision: u64, offset: usize) -> Option<Vec<Value>> {
+    let watched = w().lock().unwrap();
+    let state = watched.get(project)?;
+    if state.revision != revision { return None }
+    Some(state.overflow.get(offset..)?.iter().take(256).cloned().collect())
 }
 
 /// The project's root schematic.
@@ -205,7 +220,7 @@ impl mgmt::Panel for BomPanel {
     fn label(&self) -> &'static str { "BOM" }
     fn watch(&self, hub: &Arc<Hub>, pro: &str) {
         let sch = sch_of(pro);
-        let fresh = { let mut m = w().lock().unwrap(); let fresh = !m.contains_key(pro); let e = m.entry(pro.to_string()).or_insert(Watched { sch: sch.clone(), seen: Instant::now(), paths: vec![], stamps: vec![], last: Value::Null, ps: vec![], source: String::new() }); e.seen = Instant::now(); e.sch = sch; fresh };
+        let fresh = { let mut m = w().lock().unwrap(); let fresh = !m.contains_key(pro); let e = m.entry(pro.to_string()).or_insert(Watched { overflow: vec![], revision: 0, sch: sch.clone(), seen: Instant::now(), paths: vec![], stamps: vec![], last: Value::Null, ps: vec![], source: String::new() }); e.seen = Instant::now(); e.sch = sch; fresh };
         let (hub, pro) = (hub.clone(), pro.to_string());
         // a project shown again publishes again (a client that joined has it from the hub's info; this is for one the hub forgot)
         tokio::spawn(async move { if fresh || !hub.info_now()[mgmt::data_key("bom", &pro)].is_string() { refresh(&hub, &pro).await } });

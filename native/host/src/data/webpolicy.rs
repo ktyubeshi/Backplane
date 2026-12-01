@@ -104,6 +104,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "mentions.list"
         | "message.image"
         | "mgmt.bom.alts"
+        | "mgmt.bom.page"
         | "mgmt.life.part"
         | "mgmt.watch"
         | "models.list"

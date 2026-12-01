@@ -519,10 +519,11 @@ dependencies = [
 
 [[package]]
 name = "backplane-gpui"
-version = "0.16.4"
+version = "0.16.6-nightly.20261130.1.bom.1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "backplane-spreadsheet",
  "base64 0.22.1",
  "blade-graphics",
  "blade-macros",
@@ -550,6 +551,13 @@ dependencies = [
  "ureq 2.12.1",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "backplane-spreadsheet"
+version = "0.1.0"
+dependencies = [
+ "gpui",
 ]
 
 [[package]]

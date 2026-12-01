@@ -399,13 +399,19 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
 
 pub struct BomEditRpc;
 impl crate::api::RpcHandler for BomEditRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.bom.edit", "mgmt.bom.alts"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.bom.edit", "mgmt.bom.alts", "mgmt.bom.page"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a crate::api::Caller, id: &'a Value, _m: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let err = |e: &str| vec![json!({"t":"reply","id":id,"ok":false,"error":e})];
             let pro = match embed::resolve_pro(p["project"].as_str().unwrap_or("")) { Ok(p) => p, Err(e) => return err(&e) };
             let dir = std::path::Path::new(&pro).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
             if !super::known_root(hub, &dir, "").await { return err("not in a project this hub knows") }
+            if _m == "mgmt.bom.page" {
+                return match super::bompanel::detail_page(&pro, p["revision"].as_u64().unwrap_or(0), p["offset"].as_u64().unwrap_or(0) as usize) {
+                    Some(lines) => vec![json!({"t":"reply","id":id,"ok":true,"result":{"lines":lines}})],
+                    None => err("BOM snapshot changed"),
+                }
+            }
             if _m == "mgmt.bom.alts" {
                 let fab = p["fab"].as_str().unwrap_or("").trim().to_ascii_uppercase();
                 if fab.is_empty() || !fab.starts_with('C') { return err("fab: the line's fab part number") }

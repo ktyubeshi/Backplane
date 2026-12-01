@@ -1,9 +1,13 @@
 [package]
 name = "backplane-gpui"
-version = "0.16.4"
+version = "0.16.6-nightly.20261130.1.bom.1"
 edition = "2024"
 publish = false
 default-run = "backplane-gpui"
+
+[workspace]
+members = ["spreadsheet"]
+default-members = [".", "spreadsheet"]
 
 [[bin]]
 name = "backplane-gpui"
@@ -21,6 +25,7 @@ default = []
 cef = ["dep:cef"]
 
 [dependencies]
+backplane-spreadsheet = { path = "spreadsheet" }
 time = "0.3"
 cef = { version = "=154.5.0", default-features = false, optional = true }
 # the client window's native handle, the parent of the Browser tab's windowed Chromium (viewers/cef_native.rs); the version gpui implements

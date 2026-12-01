@@ -88,7 +88,7 @@ has_ctl() { python3 -c 'import json,sys; c=json.loads(sys.argv[1]).get("controls
 cat >"$OUT/script.json" <<'EOF'
 [{"select":0},{"wait":2000},{"click":"rail:Board"},{"wait":2500},{"mark":"board"},{"wait":800},
  {"click":"mgmt:bom"},{"wait":2000},{"mark":"bom_open"},{"wait":1500},
- {"click":"mgmt:bom:row:R1"},{"wait":2500},{"mark":"row_pressed"},{"wait":1200},
+ {"pointer":"bom:highlight-mode"},{"wait":200},{"click":"mgmt:bom:row:R1"},{"wait":2500},{"mark":"row_pressed"},{"wait":1200},
  {"click":"mgmt:bottom"},{"wait":2000},{"mark":"docked"},{"wait":1500},
  {"mgmt":"bom:row:C1"},{"wait":300},{"mgmt":"bom:alts"},{"wait":3000},{"mark":"alts"},{"wait":800},
  {"click":"mgmt:right"},{"wait":800},{"click":"mgmt:life"},{"wait":6000},{"mgmt":"life:part:mpn:E2E-FILE"},{"wait":2500},{"mark":"life"},{"wait":1500}]
