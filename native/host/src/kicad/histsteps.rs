@@ -236,17 +236,44 @@ fn moved_aside(g: &str) -> Vec<String> {
 const GIT_LIMIT: Duration = Duration::from_secs(10);
 /// All of one `history.steps`' git: past this it answers with the steps found so far (a folder not yet read shows none).
 const STEPS_LIMIT: Duration = Duration::from_secs(30);
-/// Which of `commits` the git dir `g` has (a read: rev-list of the commits themselves, missing ones ignored), None when it was not read by
-/// `until` (or within GIT_LIMIT). Killed with its future: a request given up or replaced leaves no git running.
+/// Probe commit headers in the recorded object directory. Older histories with abbreviated
+/// IDs and unsupported stores use rev-list within the same deadline.
 async fn have(g: &str, commits: &[String], until: Instant) -> Option<std::collections::HashSet<String>> {
-    let left = until.saturating_duration_since(Instant::now()).min(GIT_LIMIT);
-    if left.is_zero() { return None }
+    let deadline = until.min(Instant::now() + GIT_LIMIT);
+    if Instant::now() >= deadline { return None }
     let g = norm_win_sep(cfg!(windows), g);
-    let mut args: Vec<&str> = vec!["--git-dir", &g, "rev-list", "--no-walk", "--ignore-missing"]; args.extend(commits.iter().map(String::as_str));
+    let dir = g.clone();
+    let ids = commits.iter().map(|word| gix::ObjectId::from_hex(word.as_bytes())).collect::<Result<Vec<_>, _>>();
+    if let Ok(ids) = ids {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let repo = crate::git_object::open(&dir)?;
+                let mut found = std::collections::HashSet::new();
+                for id in ids {
+                    if tx.is_closed() || Instant::now() >= deadline { return None }
+                    if id.kind() != repo.object_hash() { continue }
+                    if let Some(header) = repo.try_find_header(id).ok()? {
+                        if header.kind() != gix::object::Kind::Commit { return None }
+                        found.insert(id.to_string());
+                    }
+                }
+                Some(found)
+            })();
+            let _ = tx.send(result);
+        });
+        if let Ok(Some(found)) = tokio::time::timeout_at(deadline.into(), rx).await.ok()? {
+            return Some(found)
+        }
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() { return None }
+    let mut args = vec!["--git-dir", &g, "rev-list", "--no-walk", "--ignore-missing"];
+    args.extend(commits.iter().map(String::as_str));
     let r = fgit::read_within(left, "git", &args, "/", &[]).await;
     if r.code == 124 { return None }
     if r.code != 0 { return Some(Default::default()) }
-    Some(r.out.lines().map(|l| l.trim().to_string()).filter(|l| l.len() >= 7).collect())
+    Some(r.out.lines().map(str::trim).filter(|l| l.len() >= 7).map(str::to_owned).collect())
 }
 
 /// The run now going for each request key, and where its answer comes.

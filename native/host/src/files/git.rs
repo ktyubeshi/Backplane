@@ -6,13 +6,12 @@
 use std::path::Path;
 use crate::git_read;
 mod process;
+mod index;
 pub(crate) use process::{timed_output, within};
 #[cfg(unix)]
 pub(super) use process::wait_for_killed_group;
 
 pub const SAFE: &str = include_str!("scripts/safe.sh");
-// (scripts/index_seed.sh stays in the tree for test/files/extract_scripts.py's equality check and files/snapshot.rs's own use;
-// the hub's snapshot seeds its index natively, `index_seed` below)
 const STEP: &str = include_str!("scripts/step.sh");
 const REFS: &str = include_str!("scripts/refs.sh");
 const INIT: &str = include_str!("scripts/init.sh");
@@ -322,13 +321,16 @@ pub(crate) async fn run_stdout_bytes(cwd: &str, args: &[&str]) -> Result<Vec<u8>
         Err(e) => Err(e.to_string()),
     }
 }
-/// Git.snapshot's index seed, native (was scripts/index_seed.sh through sh; that spawn is one of two left in a snapshot on Windows, where
-/// a process costs): the thread's private index seeded from the repository's own, so its `add -A` and `write-tree` never touch the real
-/// index. The real index's listing is captured as raw stdout bytes (no stderr merged, no UTF-8 mangling), the private index removed and
-/// refilled from it; a repository with no index yet (nothing ever staged) leaves none.
+/// Copy the real index's paths, modes, stages and object IDs into a private index.
+/// Git handles formats that gix cannot read. The real index stays untouched.
 pub async fn index_seed(cwd: &str, idx: &str) -> Result<(), String> {
     // writes a private index inside the real repository's git dir: never on a copy hub (F-014)
     if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
+    if index::seed(cwd, idx, false).await.is_ok() { return Ok(()) }
+    seed_with_git(cwd, idx).await
+}
+
+async fn seed_with_git(cwd: &str, idx: &str) -> Result<(), String> {
     let src = seq(run(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).await, false)?;
     if !Path::new(&src).is_file() { let _ = std::fs::remove_file(idx); return Ok(()) }
     let listing = run_stdout_bytes(cwd, &["ls-files", "--full-name", "--stage", "-z", "--", ":/"]).await?;
@@ -351,18 +353,21 @@ pub async fn listed_files(cwd: &str, untracked: bool) -> Result<Vec<String>, Str
 pub async fn snapshot(cwd: &str, _thread: &str) -> Result<String, String> {
     // `add -A` / `write-tree` write the private index and loose objects into the real repository: never on a copy hub (F-014)
     if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
+    if let Some(tree) = git_read::status::clean_tree(cwd).await { return Ok(tree) }
     let gd = git_read::git_dir(cwd).await.map_err(|e| format!("error: {e}"))?;
-    process::with_private_index(&gd, |idx| async move {
+    with_safe(cwd, process::with_private_index(&gd, |idx| async move {
         seed(cwd, &idx).await?;
         seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
         seq(run_idx(cwd, &idx, &["write-tree"]).await, false)
-    }).await
+    })).await
 }
 /// The thread's private index from the real one, skip-worktree bits included: a code worktree's design files are skip-worktree
 /// (kicad::canonical::strip_design), not on disk there and not deleted either. Without the bit `add -A` took them for deleted, and a
 /// hardware thread's Diff listed every design file as removed.
 async fn seed(cwd: &str, idx: &str) -> Result<(), String> {
-    index_seed(cwd, idx).await?;
+    if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
+    if index::seed(cwd, idx, true).await.is_ok() { return Ok(()) }
+    seed_with_git(cwd, idx).await?;
     let skip = skip_worktree(&run_ro(cwd, &["ls-files", "-t", "-z"]).await.out);
     for chunk in skip.chunks(200) { let mut a = vec!["update-index", "--skip-worktree", "--"]; a.extend(chunk.iter().map(String::as_str)); seq(run_idx(cwd, idx, &a).await, false)?; }
     Ok(())
@@ -423,14 +428,22 @@ pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
 }
 /// Git.step.capture: a step of the thread's KiCad files ("" when nothing changed); `reg` is the hub's history.trusted file.
 pub async fn step_capture(cwd: &str, thread: &str, reg: &str) -> String {
-    if !super::threadpath::absolute(cwd) { return String::new() } let r = sh(STEP, &[cwd, &b64url(thread), reg], "/", &[]).await; if r.code == 0 { r.out } else { String::new() } }
+    if !super::threadpath::absolute(cwd) { return String::new() }
+    let name = b64url(thread);
+    if git_read::status::design_step_unchanged(cwd, name.clone()).await { return String::new() }
+    let r = sh(STEP, &[cwd, &name, reg], "/", &[]).await;
+    if r.code == 0 { r.out } else { String::new() }
+}
 /// Git.refs: what a file may be compared with (git dir, top, then `kind\tlabel\tcommit` lines). A pure read: killed with its future, so a
 /// caller's timeout (history.steps, #1110) leaves no git running.
 pub async fn refs(cwd: &str, thread: &str) -> String {
     if !super::threadpath::absolute(cwd) { return String::new() } let r = sh_read(REFS, &[cwd, &b64url(thread)], "/", &[]).await; if r.code == 0 { r.out } else { String::new() } }
 /// Just the git dir and top lines of `refs.sh` (`history.steps` needs only those, not branches/tags/log).
 pub async fn repo_dirs(cwd: &str) -> String {
-    if !super::threadpath::absolute(cwd) { return String::new() } let r = sh_read(REFS, &[cwd, "", "--dirs"], "/", &[]).await; if r.code == 0 { r.out } else { String::new() }
+    if !super::threadpath::absolute(cwd) { return String::new() }
+    if let Ok(dirs) = git_read::history_dirs(cwd).await { return dirs }
+    let r = sh_read(REFS, &[cwd, "", "--dirs"], "/", &[]).await;
+    if r.code == 0 { r.out } else { String::new() }
 }
 /// Git.show: a file as a commit has it (`git --git-dir G show OBJ`), None when it is not there.
 pub async fn show(gitdir: &str, obj: &str) -> Option<Vec<u8>> {
@@ -688,6 +701,7 @@ mod tests {
         std::fs::write(format!("{d}/b.kicad_pcb"), "(kicad_pcb)").unwrap();
         let s1 = step_capture(&d, "th", &reg).await; let l: Vec<&str> = s1.split('\n').collect();
         assert_eq!(l[0].len(), 40); assert_eq!(l[1], ""); assert!(l[2].ends_with(".git")); assert!(l[3].len() > 1 && s1.contains("b.kicad_pcb"), "{s1:?}");
+        assert!(git_read::status::design_step_unchanged(&d, b64url("th")).await, "the untracked board already matches its recorded step");
         assert_eq!(step_capture(&d, "th", &reg).await, ""); // nothing changed
         std::fs::write(format!("{d}/b.kicad_pcb"), "(kicad_pcb 2)").unwrap();
         let s2 = step_capture(&d, "th", &reg).await; assert_eq!(s2.split('\n').nth(1).unwrap(), l[0]);

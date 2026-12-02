@@ -13,15 +13,20 @@ pub fn native_path(path: &str) -> PathBuf {
 }
 
 /// Open exactly the recorded Git directory. Searching its parents could select another project.
-pub fn blob(git_dir: &str, spec: &str) -> Option<Vec<u8>> {
+pub fn open(git_dir: &str) -> Option<gix::Repository> {
     let path = native_path(git_dir);
-    if !path.is_absolute() || spec.starts_with('-') {
+    if !path.is_absolute() {
         return None;
     }
     let opts = gix::open::Options::default()
         .open_path_as_is(true)
         .bail_if_untrusted(true);
-    let repo = gix::open_opts(path, opts).ok()?;
+    gix::open_opts(path, opts).ok()
+}
+
+pub fn blob(git_dir: &str, spec: &str) -> Option<Vec<u8>> {
+    if spec.starts_with('-') { return None; }
+    let repo = open(git_dir)?;
     let mut blob = repo
         .rev_parse_single(spec)
         .ok()?

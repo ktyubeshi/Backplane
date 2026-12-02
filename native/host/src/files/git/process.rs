@@ -45,6 +45,10 @@ pub(crate) async fn timed_output(command: Command, limit: Duration) -> io::Resul
         .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
+pub(super) fn private_index_dir() -> Option<Arc<TempDir>> {
+    PRIVATE_INDEX.try_with(Clone::clone).ok()
+}
+
 pub(super) async fn with_private_index<F, Fut, T>(git_dir: &str, work: F) -> Result<T, String>
 where
     F: FnOnce(String) -> Fut,
