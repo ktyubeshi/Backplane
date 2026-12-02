@@ -26,7 +26,7 @@ fn gh_cmd(gh: &std::path::Path) -> tokio::process::Command {
 }
 async fn out(mut c: tokio::process::Command, secs: u64) -> Option<String> {
     c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    match tokio::time::timeout(Duration::from_secs(secs), c.output()).await { Ok(Ok(o)) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()), _ => None }
+    match crate::files::git::timed_output(c, Duration::from_secs(secs)).await { Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()), _ => None }
 }
 
 /// The accounts gh is signed in to on github.com, the active one first (`gh auth status`'s "account <name>" lines).
@@ -66,7 +66,7 @@ async fn load() -> (Vec<Row>, &'static str) {
     let Some(gh) = gh_path() else { return (vec![], "nogh") };
     let mut st = gh_cmd(&gh); st.args(["auth", "status", "--hostname", "github.com"]);
     st.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let status = match tokio::time::timeout(Duration::from_secs(15), st.output()).await { Ok(Ok(o)) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), _ => return (vec![], "error") };
+    let status = match crate::files::git::timed_output(st, Duration::from_secs(15)).await { Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), _ => return (vec![], "error") };
     let accounts = accounts_of(&status);
     if accounts.is_empty() { return (vec![], "signedout") }
     let mut tasks = vec![];

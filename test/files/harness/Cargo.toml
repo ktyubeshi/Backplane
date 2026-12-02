@@ -11,8 +11,10 @@ path = "../../../native/host/src/bin/bp-plot.rs"
 opt-level = 3
 [dependencies]
 anyhow = "1"
+tempfile = "3"
+process-wrap = { version = "11", default-features = false, features = ["std", "tokio1", "job-object", "creation-flags", "kill-on-drop", "process-group"] }
 gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "sha256", "status"] }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "process", "macros", "fs", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "macros", "sync", "fs", "io-util", "time"] }
 sha2 = "0.10"

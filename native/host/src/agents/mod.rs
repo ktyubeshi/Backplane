@@ -877,10 +877,10 @@ impl HistJob { fn clone_job(&self) -> HistJob { self.clone() } }
 const HIST_CAP: usize = 256; const HIST_STEPS_MAX: usize = 128;
 const HIST_IDLE: Duration = Duration::from_secs(300); const HIST_JOB: Duration = Duration::from_secs(120);
 /// The worker behind `hist`: jobs one at a time in arrival order; ends when idle for `idle` or when every sender is gone; gives a job up after `per_job`.
-pub(crate) async fn hist_worker<F, Fut>(mut rx: mpsc::Receiver<(Option<JobGuard>, HistJob)>, idle: Duration, per_job: Duration, mut run: F) where F: FnMut(HistJob) -> Fut, Fut: std::future::Future<Output = ()> {
+pub(crate) async fn hist_worker<F, Fut>(mut rx: mpsc::Receiver<(Option<HistGuard>, HistJob)>, idle: Duration, per_job: Duration, mut run: F) where F: FnMut(HistJob) -> Fut, Fut: std::future::Future<Output = ()> {
     loop {
         match tokio::time::timeout(idle, rx.recv()).await {
-            Ok(Some((_g, j))) => { if tokio::time::timeout(per_job, run(j.clone())).await.is_err() { eprintln!("agents: a design-history capture ({j:?}) took more than {per_job:?}: no longer waited for (its git child, if started, is not killed), the later ones go on") } }
+            Ok(Some((_g, j))) => { if crate::files::git::within(per_job, run(j.clone())).await.is_err() { eprintln!("agents: a design-history capture ({j:?}) took more than {per_job:?}: its process tree has been stopped") } }
             _ => break,
         }
     }
@@ -908,13 +908,14 @@ async fn ends_settled(e: Arc<HistEnds>, ag: Arc<Agents>, th: String, say: Durati
     ag.commit_events(vec![json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, ag.seq()),"tone":"info","kind":"checkpoint","summary":"Saving the last turn's checkpoint\u{2026}","at":now})]).await;
     tokio::select! { _ = tokio::time::timeout(HIST_JOB.saturating_sub(say), wait(e.clone())) => true, _ = e.stopped_since(gen) => false }
 }
-struct EndDone(Arc<HistEnds>);
+pub(crate) struct EndDone(Arc<HistEnds>);
+type HistGuard = (JobGuard, Option<EndDone>);
 impl Drop for EndDone { fn drop(&mut self) { self.0.n.fetch_sub(1, Relaxed); self.0.done.notify_waiters() } }
 struct Actor {
     hist_ends: Arc<HistEnds>,
     /// The reply of the command being handled, until it is sent: sent early (the events are durable) when the turn has to wait for the earlier turn's end capture, so the caller is not held for it
     early: Option<oneshot::Sender<Result<(), String>>>,
-    hist_tx: Option<mpsc::Sender<(Option<JobGuard>, HistJob)>>, person: bool, /** the newest turn here is the person's own press (Copy.turns) */ pressed: bool,
+    hist_tx: Option<mpsc::Sender<(Option<HistGuard>, HistJob)>>, person: bool, /** the newest turn here is the person's own press (Copy.turns) */ pressed: bool,
     ag: Arc<Agents>, th: String, cx: Cx, live_proc: Option<Live>,
     lines: Option<mpsc::Receiver<String>>, exit: Option<oneshot::Receiver<Exit>>,
     live: String, live_gen: u64, ahead: String, last_user: String, recent: VecDeque<String>, pacing: Option<Instant>, rid: u64,
@@ -1637,29 +1638,31 @@ impl Actor {
     /// A thread's design-history captures run one after another, in the order they were asked for: two captures overlapping on one thread's index could see each other's
     /// changes (a step logged against the wrong entry, or an index lock clash), and a turn's end capture must not be overtaken by the next turn's start.
     /// Bounded: a burst of tool-end steps past HIST_STEPS_MAX waiting is dropped (counted), starts and ends always fit. The worker ends after HIST_IDLE with nothing to do
-    /// (a deleted or retired thread's actor sends nothing more), and the wait for one capture that hangs ends after HIST_JOB so the later ones still run (the future is dropped; a git child it already started is not killed and may run beside the next one, rarely).
+    /// (a deleted or retired thread's actor sends nothing more), and the wait for one capture that hangs ends after HIST_JOB so the later ones still run after its Git processes have been reaped.
     fn hist(&mut self, j: HistJob) {
         if self.ag.stopped.load(Relaxed) || !self.ag.hub.cfg.home.exists() { return }
         let is_step = matches!(j, HistJob::Step(..));
         for attempt in 0..2 {
             if self.hist_tx.is_none() {
-                let (tx, rx) = mpsc::channel::<(Option<JobGuard>, HistJob)>(HIST_CAP); self.hist_tx = Some(tx);
-                let (hub, th, home) = (self.ag.hub.clone(), self.th.clone(), self.ag.host.home.to_string_lossy().into_owned()); let ends = self.hist_ends.clone();
-                tokio::spawn(hist_worker(rx, HIST_IDLE, HIST_JOB, move |j| { let (hub, th, home, ends) = (hub.clone(), th.clone(), home.clone(), ends.clone()); async move {
+                let (tx, rx) = mpsc::channel::<(Option<HistGuard>, HistJob)>(HIST_CAP); self.hist_tx = Some(tx);
+                let (hub, th, home) = (self.ag.hub.clone(), self.th.clone(), self.ag.host.home.to_string_lossy().into_owned());
+                tokio::spawn(hist_worker(rx, HIST_IDLE, HIST_JOB, move |j| { let (hub, th, home) = (hub.clone(), th.clone(), home.clone()); async move {
                     match j {
                         HistJob::Start(cwd, entry) => { hist::checkpoint0(hist::code_dir(&hub, &th, &cwd).await, th.clone()).await; hist::step(hub, th, cwd, entry, home, "start").await }
                         HistJob::Step(cwd, entry) => hist::step(hub, th, cwd, entry, home, "").await,
-                        HistJob::End(cwd) => { let _done = EndDone(ends); hist::step(hub.clone(), th.clone(), cwd.clone(), String::new(), home, "").await; let code = hist::code_dir(&hub, &th, &cwd).await; hist::checkpoint(code.clone(), th.clone()).await; crate::files::rail_diff_count(&hub, &th, &code).await /* the rail's Diff badge, from the checkpoint just made */ }
+                        HistJob::End(cwd) => { hist::step(hub.clone(), th.clone(), cwd.clone(), String::new(), home, "").await; let code = hist::code_dir(&hub, &th, &cwd).await; hist::checkpoint(code.clone(), th.clone()).await; crate::files::rail_diff_count(&hub, &th, &code).await /* the rail's Diff badge, from the checkpoint just made */ }
                     } } }));
             }
             let tx = self.hist_tx.as_ref().unwrap();
             if is_step && tx.capacity() < HIST_CAP - HIST_STEPS_MAX { self.ag.stats.hist_dropped.fetch_add(1, Relaxed); return } // a burst of tool ends: the newest state is captured by the next step or the end
-            let is_end = matches!(j, HistJob::End(..)); if is_end { self.hist_ends.n.fetch_add(1, Relaxed); }
-            let unsent = |a: &Actor| if is_end { a.hist_ends.n.fetch_sub(1, Relaxed); }; // the capture will not run: nothing to wait for
-            match tx.try_send((Some(JobGuard::new(&self.ag)), j.clone_job())) {
+            let end = matches!(j, HistJob::End(..)).then(|| {
+                self.hist_ends.n.fetch_add(1, Relaxed);
+                EndDone(self.hist_ends.clone())
+            });
+            match tx.try_send((Some((JobGuard::new(&self.ag), end)), j.clone_job())) {
                 Ok(()) => return,
-                Err(mpsc::error::TrySendError::Closed(_)) if attempt == 0 => { unsent(self); self.hist_tx = None } // the worker ended while idle: start another
-                Err(_) => { unsent(self); self.ag.stats.hist_dropped.fetch_add(1, Relaxed); return }
+                Err(mpsc::error::TrySendError::Closed(_)) if attempt == 0 => { self.hist_tx = None } // the worker ended while idle: start another
+                Err(_) => { self.ag.stats.hist_dropped.fetch_add(1, Relaxed); return }
             }
         }
     }
