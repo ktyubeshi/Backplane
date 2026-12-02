@@ -57,13 +57,28 @@ fn field(p: &str, i: usize) -> &str { p.split('\t').nth(i).unwrap_or("") }
 pub const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Run `c` and say whether it exited 0 within `limit`; past it the child is killed and the answer is no.
 pub fn succeeds_within(mut c: std::process::Command, limit: std::time::Duration) -> bool {
-    let Ok(mut child) = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return false };
+    use process_wrap::std::*;
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut tree = CommandWrap::from(c);
+    #[cfg(windows)]
+    tree.wrap(CreationFlags(crate::plat::proc::NO_WINDOW)).wrap(JobObject);
+    #[cfg(unix)]
+    tree.wrap(ProcessGroup::leader());
+    let Ok(mut child) = tree.spawn() else { return false };
+    #[cfg(unix)]
+    let group = child.id();
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return st.success(),
             Ok(None) if start.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(5)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return false }
+            _ => {
+                let _ = child.start_kill();
+                let _ = child.wait();
+                #[cfg(unix)]
+                git::wait_for_killed_group(group);
+                return false;
+            }
         }
     }
 }
@@ -84,7 +99,7 @@ impl ProbeBudget {
 /// Whether the revision `id` of the repository at `git_dir` holds the file `rel` (a read of the object store, nothing is checked out), within the budget.
 pub fn version_has_file_in(budget: &ProbeBudget, git_dir: &str, id: &str, rel: &str) -> bool {
     let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, "git");
-    c.args(["--git-dir", git_dir, "cat-file", "-e", &format!("{id}:{rel}")]);
+    c.env("GIT_OPTIONAL_LOCKS", "0").args(["--git-dir", git_dir, "cat-file", "-e", &format!("{id}:{rel}")]);
     budget.run(c)
 }
 pub fn hist_git(g: &str, c: &str, top: &str, rel: &str) -> String { format!("git\t{g}\t{c}\t{}\t{top}/{rel}", bj::len(top)) }

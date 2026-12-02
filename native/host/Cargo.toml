@@ -65,6 +65,8 @@ bp-bundled = { path = "crates/bp-bundled" }
 bp-plat = { path = "crates/bp-plat" }
 bp-kicad-core = { path = "crates/bp-kicad-core" }
 bp-prof = { path = "crates/bp-prof", optional = true }
+tempfile = "3"
+process-wrap = { version = "11", default-features = false, features = ["std", "tokio1", "job-object", "creation-flags", "kill-on-drop", "process-group"] }
 gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "sha256", "status"] }
 anyhow = "1"
 libc = "0.2"

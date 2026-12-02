@@ -51,7 +51,7 @@ pub async fn query<T: Send + 'static>(
 // syntax gix cannot read. Ask Git before interpreting a lookup failure as an
 // unborn HEAD or an absent checkpoint, since either decision can lead to a write.
 async fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
-    let r = crate::files::git::proc_ro("git", args, cwd, &[]).await;
+    let r = crate::files::git::read("git", args, cwd, &[]).await;
     if r.code == 0 {
         Ok(r.out.trim_end_matches(['\r', '\n']).into())
     } else {
