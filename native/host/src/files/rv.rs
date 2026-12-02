@@ -109,7 +109,7 @@ fn parts_of(root: &str) -> Vec<bom::Part> {
     for _ in 0..64 {
         if todo.is_empty() { break }
         let p = todo.remove(0);
-        let bs = plotread::version_env(&p, &git::GIT_ENV);
+        let bs = plotread::version(&p);
         let kd = plotread::kids(&p, &bs);
         known.push(p.clone());
         for (_, f) in kd.sheets { if !known.contains(&f) && !todo.contains(&f) { todo.push(f) } }
@@ -147,7 +147,7 @@ async fn bound_load(root: &str, sch: &str) -> String {
         let r = sh_ro(BOUND, &[root, &p], "/").await;
         if r.code != 0 { return bj::trim(&r.out).to_string() }
         let q = p.clone();
-        let kd = tokio::task::spawn_blocking(move || plotread::kids(&q, &plotread::version_env(&q, &git::GIT_ENV))).await;
+        let kd = tokio::task::spawn_blocking(move || plotread::kids(&q, &plotread::version(&q))).await;
         known.push(p);
         if let Ok(kd) = kd { for (_, f) in kd.sheets { if !known.contains(&f) && !todo.contains(&f) { todo.push(f) } } }
     }

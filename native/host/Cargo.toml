@@ -65,6 +65,7 @@ bp-bundled = { path = "crates/bp-bundled" }
 bp-plat = { path = "crates/bp-plat" }
 bp-kicad-core = { path = "crates/bp-kicad-core" }
 bp-prof = { path = "crates/bp-prof", optional = true }
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "sha256", "status"] }
 anyhow = "1"
 libc = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

@@ -3,6 +3,7 @@
 //! has no pull request, so this reads git itself: the branch made commits of its own (its tip is not where it was created) and its tip
 //! is in main. Once settled, a clean worktree of ours is checkpointed (a hidden ref), removed, and the branch deleted.
 //! Nothing here runs on a copy of a log (it writes git).
+use crate::git_read;
 use super::{fold::Fold, plan};
 use crate::{api::{Fut, Ticker}, files::git, hub::Hub};
 use serde_json::{json, Value};
@@ -28,12 +29,12 @@ async fn tip_born(root: &str, branch: &str, wt: &str) -> Option<(String, String)
     if has_wt { places.push((wt, "HEAD".into())) }
     places.push((root, format!("refs/heads/{branch}")));
     for (cwd, r) in places {
-        let tip = git::run_ro(cwd, &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]).await;
-        if tip.code != 0 { continue }
+        let tip = git_read::revision(cwd, &format!("{r}^{{commit}}")).await;
+        let Ok(tip) = tip else { continue };
         let log = git::run_ro(cwd, &["reflog", "show", "--format=%H", &r]).await;
         let born = if log.code == 0 { log.out.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string() } else { String::new() };
         if born.is_empty() { continue }
-        return Some((tip.out.trim().to_string(), born));
+        return Some((tip, born));
     }
     None
 }
@@ -51,8 +52,8 @@ pub async fn lane(root: &str, branch: &str, wt: &str) -> Lane {
     let Some((tip, born)) = tip_born(root, branch, wt).await else { return Lane::Empty };
     if tip == born { return Lane::Empty }
     for m in MAINS {
-        if git::run_ro(root, &["rev-parse", "--verify", "-q", &format!("{m}^{{commit}}")]).await.code != 0 { continue }
-        if git::run_ro(root, &["merge-base", "--is-ancestor", &tip, m]).await.code == 0 { return Lane::Landed("ancestor") }
+        if git_read::revision(root, &format!("{m}^{{commit}}")).await.is_err() { continue }
+        if git_read::is_ancestor(root, &tip, m).await { return Lane::Landed("ancestor") }
         let c = git::run_ro(root, &["cherry", m, &tip]).await;
         if c.code == 0 && c.out.lines().any(|l| l.starts_with('-')) && !c.out.lines().any(|l| l.starts_with('+')) { return Lane::Landed("cherry-pick") }
         let sq = git::sh_ro("mb=$(git merge-base \"$1\" \"$2\") || exit 1; d=$(git diff \"$mb\" \"$2\" | git patch-id --stable | cut -d' ' -f1); [ -n \"$d\" ] || exit 1; \
@@ -114,7 +115,7 @@ async fn clean_up(root: &str, th: &str, branch: &str, wt: &str) -> bool {
     let here = git::run_ro(root, &["symbolic-ref", "--short", "-q", "HEAD"]).await.out.trim().to_string();
     let mut all = true;
     for b in branches.iter().filter(|b| !matches!(b.as_str(), "main" | "master") && **b != here) {
-        if git::run_ro(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]).await.code == 0 && git::run(root, &["branch", "-D", b]).await.code != 0 { all = false }
+        if git_read::revision(root, &format!("refs/heads/{b}")).await.is_ok() && git::run(root, &["branch", "-D", b]).await.code != 0 { all = false }
     }
     all
 }

@@ -7,6 +7,7 @@
 // the process gate (proc, copy) and pure KiCad core come from workspace crates
 use bp_plat::{copy, plat, proc};
 use bp_kicad_core::{board, fl, glb, mesh, plot, png, schematic, sexpr, stepglb, strokefont, strokefont_data};
+#[path = "../git_object.rs"] mod git_object;
 #[path = "../kicad/plotgen.rs"] mod plotgen;
 #[path = "../kicad/plotread.rs"] mod plotread;
 /// The Altium readers are the hub's (altium/): this helper reads KiCad files only, so an Altium file is "not one of ours" here

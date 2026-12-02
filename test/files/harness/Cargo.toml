@@ -10,6 +10,8 @@ path = "../../../native/host/src/bin/bp-plot.rs"
 [profile.release]
 opt-level = 3
 [dependencies]
+anyhow = "1"
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "sha256", "status"] }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "macros", "fs", "io-util", "time"] }
