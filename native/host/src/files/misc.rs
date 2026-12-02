@@ -14,7 +14,12 @@ const FILE_OPEN: &str = include_str!("scripts/file_open.sh");
 const FILE_REVEAL: &str = include_str!("scripts/file_reveal.sh");
 const PDF: &str = include_str!("scripts/pdf.sh");
 const MECH_LIST: &str = include_str!("scripts/mech_list.sh");
-const RESOLVE: &str = include_str!("scripts/resolve.sh");
+async fn resolve(cwd: &str, name: &str) -> Result<(String, String, String), String> {
+    let top = crate::git_read::top(cwd).await.map_err(|_| "not a git repository")?;
+    let dir = crate::git_read::common_dir(cwd).await?;
+    let id = crate::git_read::revision(cwd, &format!("{name}^{{commit}}")).await.map_err(|_| format!("no commit, branch or tag named {name}"))?;
+    Ok((id, dir, top))
+}
 /// a render takes seconds of every core and memory for the whole model: one at a time, the next waits
 static RENDER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -307,10 +312,10 @@ impl RpcHandler for Misc {
                     let cwd = cwd_p.to_string_lossy().into_owned();
                     let err = |why: String| reply(false, json!({"error":why}));
                     if rf.is_empty() || rf.starts_with('-') || rf.contains('\0') { return err(format!("no commit, branch or tag named {rf}")) }
-                    let r = proc_ro("sh", &["-c", RESOLVE, "sh", &cwd, &rf], "/", &[]).await;
-                    if r.code == 0 { let ls: Vec<&str> = r.out.split('\n').collect(); let at = |i: usize| ls.get(i).map(|x| x.trim()).unwrap_or("");
-                        reply(true, json!({"resolved":{"thread":thread,"side":side,"ref":rf,"commit":at(0),"git":at(1),"top":at(2)}})) }
-                    else { err(if r.out.trim().is_empty() { format!("could not resolve {rf}") } else { r.out.trim().to_string() }) }
+                    match resolve(&cwd, &rf).await {
+                        Ok((commit, git, top)) => reply(true, json!({"resolved":{"thread":thread,"side":side,"ref":rf,"commit":commit,"git":git,"top":top}})),
+                        Err(e) => err(e),
+                    }
                 }
                 // the file picker's list (FileList.cmd): git's view of the tree in a repository (cached + untracked, not ignored), else a bounded walk; 3000 at most
                 "files.list" => {
@@ -318,9 +323,10 @@ impl RpcHandler for Misc {
                     let Some(cwd_p) = super::root_of(hub, &thread).await else { return vec![super::threadpath::refusal(id)] };
                     let cwd = cwd_p.to_string_lossy().into_owned();
                     let files: Vec<String> = if super::git::is_repo(&cwd).await {
-                        let r = super::git::run_ro(&cwd, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).await;
-                        if r.code != 0 { return reply(false, json!({"text":r.out})) }
-                        r.out.split('\0').filter(|x| !x.is_empty()).take(3000).map(str::to_string).collect()
+                        match super::git::listed_files(&cwd, true).await {
+                            Ok(files) => files.into_iter().take(3000).collect(),
+                            Err(e) => return reply(false, json!({"text":e})),
+                        }
                     } else { tokio::task::spawn_blocking(move || walk_files(std::path::Path::new(&cwd))).await.unwrap_or_default() };
                     reply(true, json!({"files":files,"thread":thread}))
                 }
@@ -404,12 +410,12 @@ mod tests {
         for f in ["a.txt", "sub/b.txt", ".hid/c.txt", "node_modules/n.js", "sub/.dot", "x/y/z/w.txt"] { std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap(); std::fs::write(d.join(f), "").unwrap() }
         assert_eq!(walk_files(&d), ["a.txt", "sub/b.txt", "x/y/z/w.txt"]);
     }
-    #[tokio::test] async fn resolve_script_names_a_ref_as_a_commit() {
+    #[tokio::test] async fn resolves_a_ref_as_a_commit() {
         let d = crate::plat::tmp::dir("res"); let cwd = d.to_string_lossy().into_owned();
         let g = |a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(&d).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap(); String::from_utf8_lossy(&o.stdout).trim().to_string() };
         g(&["init", "-q"]); std::fs::write(d.join("f"), "x").unwrap(); g(&["add", "."]); g(&["commit", "-qm", "i"]); g(&["tag", "v1"]); let head = g(&["rev-parse", "HEAD"]);
-        let r = proc("sh", &["-c", RESOLVE, "sh", &cwd, "v1"], "/", &[]).await; let ls: Vec<&str> = r.out.split('\n').collect(); assert_eq!((r.code, ls[0]), (0, head.as_str())); assert!(ls[1].ends_with(".git") && ls[2].len() > 1);
-        let r = proc("sh", &["-c", RESOLVE, "sh", &cwd, "nope"], "/", &[]).await; assert_eq!(r.code, 1); assert!(r.out.contains("no commit, branch or tag named nope"));
+        let (id, dir, top) = resolve(&cwd, "v1").await.unwrap(); assert_eq!(id, head); assert!(dir.ends_with(".git") && top.len() > 1);
+        assert_eq!(resolve(&cwd, "nope").await.unwrap_err(), "no commit, branch or tag named nope");
     }
     #[test] fn a_links_path_is_made_whole_and_loses_its_line() {
         let d = crate::plat::tmp::dir("lp"); std::fs::create_dir_all(d.join("mfg")).unwrap(); std::fs::write(d.join("mfg/a.zip"), "x").unwrap();

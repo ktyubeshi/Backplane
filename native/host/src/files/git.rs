@@ -4,7 +4,7 @@
 //! (`bp_safe`) and the capped diff behave exactly as there. Every command runs with Proc.git.env: no fsmonitor, no hooks,
 //! no pager. stdout and stderr come back together, as P.Proc.run gives them. Answers are text: the result, or "error: <git's output>".
 use std::path::Path;
-use tokio::process::Command;
+use crate::git_read;
 
 pub const SAFE: &str = include_str!("scripts/safe.sh");
 // (scripts/index_seed.sh stays in the tree for test/files/extract_scripts.py's equality check and files/snapshot.rs's own use;
@@ -286,9 +286,12 @@ pub fn b64url(s: &str) -> String {
 pub fn checkpoint_ref(thread: &str, n: u64) -> String { format!("refs/backplane/checkpoints/{}/turn/{n}", b64url(thread)) }
 fn checkpoint_prev(thread: &str, n: u64) -> String { if n == 0 { "refs/backplane/none".into() } else { checkpoint_ref(thread, n - 1) } }
 
-pub async fn is_repo(cwd: &str) -> bool { let r = run_ro(cwd, &["rev-parse", "--is-inside-work-tree"]).await; r.code == 0 && r.out.trim() == "true" }
+pub async fn is_repo(cwd: &str) -> bool { git_read::top(cwd).await.is_ok() }
 /// Git.status: `git status --porcelain=v1 --branch -uall` text, or "error: ...".
-pub async fn status(cwd: &str) -> String { flat(seq(run_ro(cwd, &["-c", "core.quotepath=false", "status", "--porcelain=v1", "--branch", "-uall"]).await, true)) }
+pub async fn status(cwd: &str) -> String {
+    if let Ok(text) = git_read::status::porcelain(cwd).await { return text }
+    flat(seq(run_ro(cwd, &["-c", "core.quotepath=false", "status", "--porcelain=v1", "--branch", "-uall"]).await, true))
+}
 
 /// Run `git args` in `cwd` and return raw stdout bytes (no stderr merged, no UTF-8 lossy conversion) on exit 0.
 async fn run_stdout_bytes(cwd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -319,11 +322,21 @@ pub async fn index_seed(cwd: &str, idx: &str) -> Result<(), String> {
     seq(run_idx_in(cwd, idx, &["-c", "core.ignorestat=false", "update-index", "-z", "--index-info"], &listing).await, false)?;
     Ok(())
 }
+/// Sparse indexes and index extensions that gix cannot decode use Git's own enumeration.
+pub async fn listed_files(cwd: &str, untracked: bool) -> Result<Vec<String>, String> {
+    if let Ok(files) = git_read::files(cwd, untracked).await { return Ok(files) }
+    let mut args = vec!["ls-files", "-z"];
+    if untracked { args.extend(["--cached", "--others", "--exclude-standard"]) }
+    let r = run_ro(cwd, &args).await;
+    if r.code != 0 { return Err(r.out) }
+    Ok(r.out.split_terminator('\0').map(str::to_owned).collect())
+}
+
 /// Git.snapshot: the work tree (tracked, ignored tracked, untracked non-ignored) as a tree id, through the thread's private index.
 pub async fn snapshot(cwd: &str, thread: &str) -> Result<String, String> {
     // `add -A` / `write-tree` write the private index and loose objects into the real repository: never on a copy hub (F-014)
     if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
-    let gd = seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, false)?;
+    let gd = git_read::git_dir(cwd).await.map_err(|e| format!("error: {e}"))?;
     let idx = format!("{gd}/backplane-{}.index", b64url(thread));
     seed(cwd, &idx).await?;
     seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
@@ -343,8 +356,8 @@ pub fn skip_worktree(out: &str) -> Vec<String> { out.split('\0').filter_map(|e| 
 /// Git.checkpoint.capture: the work tree as turn n of a thread (no commit lands on any branch); answers the commit id.
 pub async fn checkpoint_capture(cwd: &str, thread: &str, n: u64) -> Result<String, String> {
     let tree = snapshot(cwd, thread).await?;
-    let prev = run(cwd, &["rev-parse", "--verify", "-q", &checkpoint_prev(thread, n)]).await;
-    let parents: Vec<String> = if prev.code == 0 { vec!["-p".into(), prev.out.trim().into()] } else { vec![] };
+    let prev = git_read::revision(cwd, &checkpoint_prev(thread, n)).await;
+    let parents: Vec<String> = if let Ok(prev) = prev { vec!["-p".into(), prev] } else { vec![] };
     let msg = format!("backplane checkpoint {thread} turn {n}");
     let mut a: Vec<&str> = vec!["commit-tree", "--no-gpg-sign", "-m", &msg, &tree];
     a.extend(parents.iter().map(String::as_str));
@@ -355,8 +368,7 @@ pub async fn checkpoint_capture(cwd: &str, thread: &str, n: u64) -> Result<Strin
 }
 /// How many checkpoints a thread has (its next turn number): GitJob.count.
 pub async fn checkpoint_count(cwd: &str, thread: &str) -> u64 {
-    let r = proc_ro("git", &["for-each-ref", "--format=%(refname)", &format!("refs/backplane/checkpoints/{}/turn/", b64url(thread))], cwd, &[]).await;
-    if r.code == 0 { r.out.lines().filter(|l| !l.trim().is_empty()).count() as u64 } else { 0 }
+    git_read::refs(cwd, format!("refs/backplane/checkpoints/{}/turn/", b64url(thread))).await.unwrap_or_default().len() as u64
 }
 fn diff_args<'a>(a: &'a str, b: &'a str) -> Vec<&'a str> { vec!["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", a, b, "--"] }
 /// Git.run.capped: git through the cap (a file past 64 KB of changes, a diff past 128 KB, more than 150 files, are summarised).
@@ -381,9 +393,9 @@ pub async fn diff(cwd: &str, thread: &str, a: &str, b: &str) -> String {
 /// Git.checkpoint.revert: the work tree exactly as checkpoint n had it; HEAD, the branch and the real index do not move. "" when done.
 pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
     let go = async {
-        let gd = seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, false)?;
+        let gd = git_read::git_dir(cwd).await.map_err(|e| format!("error: {e}"))?;
         let idx = format!("{gd}/backplane-{}.index", b64url(thread));
-        let tree = seq(run(cwd, &["rev-parse", "--verify", &format!("{}^{{tree}}", checkpoint_ref(thread, n))]).await, false)?;
+        let tree = git_read::revision(cwd, &format!("{}^{{tree}}", checkpoint_ref(thread, n))).await.map_err(|e| format!("error: {e}"))?;
         seed(cwd, &idx).await?;
         seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
         seq(run_idx(cwd, &idx, &["read-tree", "-u", "--reset", &tree]).await, false)?;
@@ -404,8 +416,8 @@ pub async fn repo_dirs(cwd: &str) -> String {
 }
 /// Git.show: a file as a commit has it (`git --git-dir G show OBJ`), None when it is not there.
 pub async fn show(gitdir: &str, obj: &str) -> Option<Vec<u8>> {
-    let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, "sh").args(["-c", "exec 2>/dev/null; git --git-dir=\"$1\" show \"$2\"", "sh", gitdir, obj]).current_dir("/").stdin(std::process::Stdio::null()).envs(GIT_ENV.iter().copied()).kill_on_drop(true).output().await.ok()?; // a pure read: killed with its future
-    if o.status.success() { Some(o.stdout) } else { None }
+    let (dir, spec) = (gitdir.to_owned(), obj.to_owned());
+    tokio::task::spawn_blocking(move || crate::git_object::blob(&dir, &spec)).await.ok().flatten()
 }
 
 // --- stacked actions (Git.act): commit | push | create_pr | commit_push | commit_push_pr | init

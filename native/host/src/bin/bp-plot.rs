@@ -5,6 +5,7 @@
 //! bp-plot --frame MODEL.glb OUT writes the model as the client's solid frame ({key, n, mesh}), past the hub's size limit: what `backplane-gpui --solid-demo FILE` measures.
 #![allow(dead_code)]
 // the process gate (proc.rs, copy.rs): the helper makes its git / kicad-cli / step children through it like the hub
+#[path = "../git_object.rs"] mod git_object;
 #[path = "../copy.rs"] mod copy;
 #[path = "../proc.rs"] mod proc;
 #[path = "../plat/mod.rs"] #[allow(dead_code)] mod plat;

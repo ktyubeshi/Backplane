@@ -14,6 +14,7 @@ path = "src/main.rs"
 e2e-trust = []
 
 [dependencies]
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "sha256", "status"] }
 anyhow = "1"
 libc = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

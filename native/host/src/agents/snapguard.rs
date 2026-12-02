@@ -8,6 +8,7 @@
 //!   review made opens an ask to restore (`turn_guard_end`).
 //! - `/restore` (or `/restore <turn>`) from the person, and the ask's Restore, put the project back to before a turn as a new commit
 //!   (`restore_turn`); the state before the restore is kept as a commit too.
+use crate::git_read;
 use super::{lines::hub_id, now_s, Agents};
 use crate::files::kicad::canonical as kc;
 use crate::files::snapshot as sn;
@@ -497,13 +498,13 @@ impl Agents {
     }
 }
 
-async fn short_of(top: &str, r: &str) -> String { crate::files::git::run_ro(top, &["rev-parse", "--short", r]).await.out.trim().to_string() }
+async fn short_of(top: &str, r: &str) -> String { git_read::short_id(top, r).await.unwrap_or_default() }
 /// The boards and schematics a snapshot has that lost a mass of their items on disk since (or are gone).
 pub async fn design_losses(top: &str, reference: &str) -> Vec<String> {
     use crate::files::git;
-    let r = git::run_ro(top, &["ls-tree", "-r", "-z", "--name-only", reference]).await;
-    let docs: Vec<String> = r.out.split('\0').filter(|p| kc::is_document(p) && kc::is_design(p)).map(str::to_string).collect();
-    let gd = git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await.out.trim().to_string();
+    let paths = git_read::tree_files(top, reference).await.unwrap_or_default();
+    let docs: Vec<String> = paths.into_iter().filter(|p| kc::is_document(p) && kc::is_design(p)).collect();
+    let gd = git_read::git_dir(top).await.unwrap_or_default();
     let mut out = vec![];
     for d in docs {
         let Some(old) = git::show(&gd, &format!("{reference}:{d}")).await else { continue };

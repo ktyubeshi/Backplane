@@ -5,6 +5,7 @@
 //! checkout's copy, for the IPC route and the direct-file tools alike; code paths are left alone.
 //! The hub commits design files straight to main (`commit_design`), so a thread's code branch
 //! never carries board changes, and one writer at a time holds each board or schematic (`doc_lock`).
+use crate::git_read;
 use super::{kserve, project::{self, Files}};
 
 const MARK: &str = "/.backplane/worktrees/";
@@ -192,6 +193,7 @@ pub fn idle_long(name: &str, holder: &str, idle: bool, now: u64) -> bool {
 /// The design files changed in the checkout at `top` (git status, porcelain -z): repo-relative.
 async fn dirty_design(top: &str) -> Result<Vec<String>, String> {
     use crate::files::git;
+    if let Ok(changes) = git_read::status::changed_paths(top).await { return Ok(changes.paths().filter(|p| is_design(p)).collect()) }
     let r = git::run_ro(top, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]).await;
     if r.code != 0 { return Err(format!("git status: {}", r.out.trim())) }
     Ok(r.out.split('\0').filter(|e| e.len() > 3).map(|e| e[3..].to_string()).filter(|p| is_design(p)).collect())
@@ -284,18 +286,19 @@ fn compose(mut parts: Vec<(u8, String, String)>) -> Described {
 pub async fn describe(top: &str, base: &str, files: &[String]) -> Described {
     use crate::files::git;
     let doc = |f: &str| f.ends_with(".kicad_pcb") || f.ends_with(".kicad_sch");
-    let gd = if base.is_empty() { String::new() } else { git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await.out.trim().to_string() };
+    let gd = if base.is_empty() { String::new() } else { git_read::git_dir(top).await.unwrap_or_default() };
     let mut plain: Vec<(u8, String, String)> = vec![]; // (rank, name, line)
     let mut read: Vec<(String, bool, bool)> = vec![]; // documents to summarize: (path, schematic, in base)
     let mut bytes = 0u64;
     for f in files {
         let name = f.rsplit('/').next().unwrap_or(f).to_string();
         let now_len = std::fs::metadata(std::path::Path::new(top).join(f)).ok().filter(|m| m.is_file()).map(|m| m.len());
-        let in_base = !base.is_empty() && git::run_ro(top, &["cat-file", "-e", &format!("{base}:{f}")]).await.code == 0;
+        let old = if base.is_empty() { None } else { git_read::object_header(top, &format!("{base}:{f}")).await };
+        let in_base = old.is_some();
         let w = match (in_base, now_len) { (false, None) => continue, (false, Some(_)) => "added", (true, None) => "removed", (true, Some(_)) => "changed" };
         plain.push((if doc(f) { 1 } else { 2 }, f.clone(), format!("{name} {w}")));
         if let (true, Some(n)) = (doc(f), now_len) {
-            let old = if in_base { git::run_ro(top, &["cat-file", "-s", &format!("{base}:{f}")]).await.out.trim().parse::<u64>().unwrap_or(u64::MAX) } else { 0 };
+            let old = old.map_or(0, |h| h.size);
             bytes = bytes.saturating_add(old).saturating_add(n);
             read.push((f.clone(), f.ends_with(".kicad_sch"), in_base));
         }
@@ -339,9 +342,7 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
     use crate::files::git;
     if crate::copy::on() { return Err("a hub on a copy records no commits".into()) }
     if split_worktree(root).is_some() { return Err("that folder is a worktree, not the main checkout".into()) }
-    let r = git::run_ro(root, &["rev-parse", "--show-toplevel"]).await;
-    if r.code != 0 { return Err("the project is not in a git repository".into()) }
-    let top = r.out.trim().to_string();
+    let top = git_read::top(root).await.map_err(|_| "the project is not in a git repository")?;
     let _l = crate::files::snapshot::repo_lock(&top).await; // one hub git write at a time on a repository: the turn snapshots (#1163) use the same index
     let r = git::run_ro(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
     // a detached HEAD: never committed onto (as before); kept off the branch, the change is recorded on refs/backplane/design/detached
@@ -353,11 +354,11 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
     let files: Vec<String> = dirty_design(&top).await?.into_iter().filter(|p| !skipped(p)).collect();
     if files.is_empty() { return Ok(Recorded::default()) }
     // the board families this commit adds or removes, seen before it is made (usage counting: settings/telemetry_usage.rs)
-    let had_head = git::run_ro(&top, &["rev-parse", "-q", "--verify", "HEAD"]).await.code == 0;
+    let had_head = git_read::revision(&top, "HEAD").await.is_ok();
     let mut stems: Vec<String> = files.iter().filter_map(|p| p.strip_suffix(".kicad_pro").or_else(|| p.strip_suffix(".kicad_pcb")).map(str::to_string)).collect(); stems.sort(); stems.dedup();
     let mut fams: Vec<Family> = vec![];
     for st in stems {
-        let mut before = false; for ext in [".kicad_pro", ".kicad_pcb"] { if had_head && git::run_ro(&top, &["cat-file", "-e", &format!("HEAD:{st}{ext}")]).await.code == 0 { before = true } }
+        let mut before = false; for ext in [".kicad_pro", ".kicad_pcb"] { if had_head && git_read::object_header(&top, &format!("HEAD:{st}{ext}")).await.is_some() { before = true } }
         let now = [".kicad_pro", ".kicad_pcb"].iter().any(|ext| std::path::Path::new(&format!("{top}/{st}{ext}")).is_file());
         fams.push((st, before, now));
     }
@@ -378,7 +379,7 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
     let mut ci = vec!["commit", "--only", "-q", "--no-verify", "-m", msg, "--"]; ci.extend(files.iter().map(String::as_str));
     let r = git::run(&top, &ci).await;
     if r.code != 0 { return Err(commit_refused(&r.out)) }
-    let commit = git::run_ro(&top, &["rev-parse", "--short", "HEAD"]).await.out.trim().to_string();
+    let commit = git_read::short_id(&top, "HEAD").await.unwrap_or_default();
     let pushed = if push { push_upstream(&top, &branch).await } else { String::new() };
     Ok(Recorded { commit, files, pushed, new_boards, reference: String::new() })
 }
@@ -399,8 +400,7 @@ pub async fn push_upstream(top: &str, branch: &str) -> String {
 pub async fn main_branch(root: &str) -> Option<(String, String)> {
     use crate::files::git;
     if split_worktree(root).is_some() { return None }
-    let top = git::run_ro(root, &["rev-parse", "--show-toplevel"]).await; if top.code != 0 { return None }
-    let top = top.out.trim().to_string();
+    let top = git_read::top(root).await.ok()?;
     let b = git::run_ro(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).await; if b.code != 0 || b.out.trim().is_empty() { return None }
     Some((top, b.out.trim().to_string()))
 }
@@ -420,9 +420,8 @@ pub async fn unpushed(root: &str) -> Option<(u64, String)> {
 pub async fn strip_design(wt: &str) -> Result<usize, String> {
     use crate::files::git;
     if split_worktree(wt).is_none() { return Err("not a thread worktree".into()) }
-    let r = git::run_ro(wt, &["ls-files", "-z"]).await;
-    if r.code != 0 { return Err(format!("git ls-files: {}", r.out.trim())) }
-    let ds: Vec<&str> = r.out.split('\0').filter(|p| !p.is_empty() && is_design(p)).collect();
+    let files = git::listed_files(wt, false).await?;
+    let ds: Vec<&str> = files.iter().map(String::as_str).filter(|p| is_design(p)).collect();
     for chunk in ds.chunks(200) {
         let mut a = vec!["update-index", "--skip-worktree", "--"]; a.extend(chunk);
         let r = git::run(wt, &a).await; if r.code != 0 { return Err(format!("git update-index: {}", r.out.trim())) }
