@@ -5,6 +5,10 @@
 //! no pager. stdout and stderr come back together, as P.Proc.run gives them. Answers are text: the result, or "error: <git's output>".
 use std::path::Path;
 use crate::git_read;
+mod process;
+pub(crate) use process::{timed_output, within};
+#[cfg(unix)]
+pub(super) use process::wait_for_killed_group;
 
 pub const SAFE: &str = include_str!("scripts/safe.sh");
 // (scripts/index_seed.sh stays in the tree for test/files/extract_scripts.py's equality check and files/snapshot.rs's own use;
@@ -31,11 +35,10 @@ async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kil
     // a copy of a log runs no network command (copy.rs: curl, gh, ssh, git push/fetch..., also through sh -c)
     if crate::copy::refused(cmd, args) { return Ran { code: 126, out: crate::copy::refusal(cmd) } }
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, cmd);
-    c.args(args).current_dir(cwd).envs(GIT_ENV.iter().copied()).envs(env.iter().copied()).kill_on_drop(kill);
-    // a listed read on a copy must not refresh the real repository's index or take its lock while a live agent works there (git status would)
-    if crate::copy::on() { c.env("GIT_OPTIONAL_LOCKS", "0"); }
-    // the exit through proc::output (proc::wait): tokio's own output() waits for SIGCHLD once the pipes close, and a macOS hub that misses it waits for ever (#1108, #1110)
-    match crate::proc::output_in(&mut c, stdin).await {
+    c.args(args).current_dir(cwd).envs(GIT_ENV.iter().copied()).envs(env.iter().copied());
+    // A read must not refresh the index or take an optional lock while a writer works.
+    if !write { c.env("GIT_OPTIONAL_LOCKS", "0"); }
+    match process::output(c, kill, stdin).await {
         Ok(o) => { let mut out = String::from_utf8_lossy(&o.stdout).into_owned(); out.push_str(&String::from_utf8_lossy(&o.stderr)); Ran { code: o.status.code().unwrap_or(1), out } }
         Err(e) => Ran { code: 127, out: e.to_string() },
     }
@@ -55,7 +58,7 @@ pub async fn read(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> 
 /// `read` under a time limit: past it the child is killed (its future dropped) and the answer is code 124. A read that could hang the caller
 /// (a git on a large history, a child exit the hub missed: #1108, #1110) is bounded with this, never with a bare `proc_ro`.
 pub async fn read_within(limit: std::time::Duration, cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> Ran {
-    match tokio::time::timeout(limit, read(cmd, args, cwd, env)).await { Ok(r) => r, Err(_) => Ran { code: 124, out: format!("{cmd} did not finish within {} s", limit.as_secs_f32()) } }
+    match within(limit, read(cmd, args, cwd, env)).await { Ok(r) => r, Err(_) => Ran { code: 124, out: format!("{cmd} did not finish within {} s", limit.as_secs_f32()) } }
 }
 
 /// Result of probing `git --version`.
@@ -120,24 +123,20 @@ pub async fn probe_git_cmd(
     let mut attempt = 0u8;
     loop {
         attempt += 1;
-        let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, cmd);
-        c.arg("--version")
-            .envs(GIT_ENV.iter().copied())
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let deadline = tokio::time::Instant::now() + limit;
-        let mut busy_tries = 0u8;
-        let res = loop {
-            match tokio::time::timeout_at(deadline, crate::proc::output(&mut c)).await {
-                Err(_) => break Err(None),
-                Ok(Err(e)) if e.raw_os_error() == Some(crate::plat::errno::ETXTBSY) && busy_tries < 20 => {
-                    busy_tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let res = within(limit, async {
+            let mut busy_tries = 0u8;
+            loop {
+                let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, cmd);
+                c.arg("--version").envs(GIT_ENV.iter().copied());
+                match process::output(c, true, None).await {
+                    Err(e) if e.raw_os_error() == Some(crate::plat::errno::ETXTBSY) && busy_tries < 20 => {
+                        busy_tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    res => break res,
                 }
-                Ok(Err(e)) => break Err(Some(e)),
-                Ok(Ok(o)) => break Ok(o),
             }
-        };
+        }).await.map_err(|_| None).and_then(|res| res.map_err(Some));
         match res {
             Ok(o) if o.status.success() => {
                 let stdout = String::from_utf8_lossy(&o.stdout);
@@ -206,7 +205,7 @@ async fn sh(script: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> Ran
 /// A listed read through `sh -c script`.
 pub async fn sh_ro(script: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> Ran {
     let (script, args) = carry_braces(script, args); let mut a = vec!["-c", script.as_str(), "sh"]; a.extend(args.iter().map(String::as_str));
-    proc_ro("sh", &a, cwd, env).await
+    read("sh", &a, cwd, env).await
 }
 /// `sh_ro`, killed (the `sh`, which execs or waits on its git) when the future waiting for it is dropped.
 pub async fn sh_read(script: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> Ran {
@@ -240,7 +239,7 @@ pub async fn run_env(cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Ran { gi
 /// repository's runs and what git stores or writes out is the files as they are. git is then started directly: through sh each call was
 /// bp-sh, sh, git config, awk and git (Windows: 6 to 10 s a turn's snapshot under load, Nov 19), now git config and git.
 pub async fn safe_env(cwd: &str) -> Vec<(String, String)> {
-    let r = proc_ro("git", &["config", "--show-scope", "--name-only", "--get-regexp", "^filter[.].*[.](clean|smudge|process)$"], cwd, &[]).await;
+    let r = read("git", &["config", "--show-scope", "--name-only", "--get-regexp", "^filter[.].*[.](clean|smudge|process)$"], cwd, &[]).await;
     safe_env_of(if r.code == 0 { &r.out } else { "" })
 }
 /// `safe_env` from what `git config --show-scope --name-only --get-regexp` printed (`<scope>\t<key>` a line; anything else ignored, as
@@ -264,7 +263,7 @@ async fn git_safe_in(cwd: &str, args: &[&str], env: &[(&str, &str)], write: bool
     let held = SAFE_HELD.try_with(|(c, e)| (c == cwd).then(|| e.clone())).ok().flatten();
     let safe = match held { Some(e) => e, None => safe_env(cwd).await };
     let mut e: Vec<(&str, &str)> = safe.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(); e.extend_from_slice(env);
-    spawn_in("git", args, cwd, &e, false, write, stdin).await
+    spawn_in("git", args, cwd, &e, !write, write, stdin).await
 }
 /// Git.seq: a non-zero exit is "error: <output>", else the trimmed output (raw keeps it untouched, for diffs).
 fn seq(r: Ran, raw: bool) -> Result<String, String> { if r.code == 0 { Ok(if raw { r.out } else { r.out.trim().to_string() }) } else { Err(format!("error: {}", r.out.trim())) } }
@@ -300,8 +299,8 @@ async fn run_stdout_bytes(cwd: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     if crate::copy::refused("git", args) { return Err(crate::copy::refusal("git")) }
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, "git");
     c.args(args).current_dir(cwd).envs(GIT_ENV.iter().copied());
-    if crate::copy::on() { c.env("GIT_OPTIONAL_LOCKS", "0"); }
-    match crate::proc::output(&mut c).await {
+    c.env("GIT_OPTIONAL_LOCKS", "0");
+    match process::output(c, true, None).await {
         Ok(o) if o.status.success() => Ok(o.stdout),
         Ok(o) => Err(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string()),
         Err(e) => Err(e.to_string()),
@@ -332,15 +331,16 @@ pub async fn listed_files(cwd: &str, untracked: bool) -> Result<Vec<String>, Str
     Ok(r.out.split_terminator('\0').map(str::to_owned).collect())
 }
 
-/// Git.snapshot: the work tree (tracked, ignored tracked, untracked non-ignored) as a tree id, through the thread's private index.
-pub async fn snapshot(cwd: &str, thread: &str) -> Result<String, String> {
+/// Git.snapshot: the work tree (tracked, ignored tracked, untracked non-ignored) as a tree id, through a private index for this capture.
+pub async fn snapshot(cwd: &str, _thread: &str) -> Result<String, String> {
     // `add -A` / `write-tree` write the private index and loose objects into the real repository: never on a copy hub (F-014)
     if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
     let gd = git_read::git_dir(cwd).await.map_err(|e| format!("error: {e}"))?;
-    let idx = format!("{gd}/backplane-{}.index", b64url(thread));
-    seed(cwd, &idx).await?;
-    seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
-    seq(run_idx(cwd, &idx, &["write-tree"]).await, false)
+    process::with_private_index(&gd, |idx| async move {
+        seed(cwd, &idx).await?;
+        seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
+        seq(run_idx(cwd, &idx, &["write-tree"]).await, false)
+    }).await
 }
 /// The thread's private index from the real one, skip-worktree bits included: a code worktree's design files are skip-worktree
 /// (kicad::canonical::strip_design), not on disk there and not deleted either. Without the bit `add -A` took them for deleted, and a
@@ -393,13 +393,15 @@ pub async fn diff(cwd: &str, thread: &str, a: &str, b: &str) -> String {
 /// Git.checkpoint.revert: the work tree exactly as checkpoint n had it; HEAD, the branch and the real index do not move. "" when done.
 pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
     let go = async {
+        if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
         let gd = git_read::git_dir(cwd).await.map_err(|e| format!("error: {e}"))?;
-        let idx = format!("{gd}/backplane-{}.index", b64url(thread));
         let tree = git_read::revision(cwd, &format!("{}^{{tree}}", checkpoint_ref(thread, n))).await.map_err(|e| format!("error: {e}"))?;
-        seed(cwd, &idx).await?;
-        seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
-        seq(run_idx(cwd, &idx, &["read-tree", "-u", "--reset", &tree]).await, false)?;
-        Ok::<String, String>(String::new())
+        process::with_private_index(&gd, |idx| async move {
+            seed(cwd, &idx).await?;
+            seq(run_idx(cwd, &idx, &["add", "-A"]).await, false)?;
+            seq(run_idx(cwd, &idx, &["read-tree", "-u", "--reset", &tree]).await, false)?;
+            Ok(String::new())
+        }).await
     };
     flat(go.await)
 }
@@ -555,6 +557,16 @@ mod tests {
         let l = "local\tfilter.lfs.clean\nglobal\tfilter.lfs.smudge\nworktree\tfilter.x.process\nsystem\tfilter.y.clean\nwarning: something\n";
         assert_eq!(safe_env_of(l), [("GIT_CONFIG_KEY_5", "filter.lfs.clean"), ("GIT_CONFIG_VALUE_5", ""), ("GIT_CONFIG_KEY_6", "filter.x.process"), ("GIT_CONFIG_VALUE_6", ""), ("GIT_CONFIG_COUNT", "7")].map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!(safe_env_of(""), [("GIT_CONFIG_COUNT".to_string(), "5".to_string())], "none: the hub's five");
+    }
+    #[tokio::test] async fn concurrent_checkpoints_have_independent_indexes() {
+        let d = tmp("concurrent-index");
+        g(&d, &["init", "-q"]).await;
+        std::fs::write(format!("{d}/tracked"), "data").unwrap();
+        g(&d, &["add", "tracked"]).await;
+        let (a, b) = tokio::join!(snapshot(&d, "same"), snapshot(&d, "same"));
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert!(std::fs::read_dir(format!("{d}/.git")).unwrap().flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with("backplane-checkpoint-")));
     }
     #[tokio::test] async fn checkpoints_diff_revert_and_status() {
         let d = tmp("cp"); g(&d, &["init", "-q"]).await; std::fs::write(format!("{d}/a.txt"), "one\n").unwrap(); g(&d, &["add", "."]).await; g(&d, &["commit", "-qm", "i"]).await;
