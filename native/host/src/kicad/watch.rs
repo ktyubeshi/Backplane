@@ -818,6 +818,7 @@ impl Plots {
                     "net" => plotgen::info_scan_any(&t, "g", &plotgen::groups_of_net(&read(&of), &t, &v)),
                     _ => vec![],
                 },
+                _ if name == "ref" => plotgen::info_scan_any(&t, &name, &value.split(',').map(str::to_owned).collect::<Vec<_>>()),
                 _ => plotgen::info_scan_any(&t, &name, &[value]),
             }
         }).await.unwrap_or_default();

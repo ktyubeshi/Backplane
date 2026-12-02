@@ -342,7 +342,7 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
     let r = git::run_ro(root, &["rev-parse", "--show-toplevel"]).await;
     if r.code != 0 { return Err("the project is not in a git repository".into()) }
     let top = r.out.trim().to_string();
-    let _l = crate::files::snapshot::repo_lock(&top).await; // one hub git write at a time on a repository: the turn snapshots (#1163) use the same index
+    let _l = git::design_step("repo_lock", crate::files::snapshot::repo_lock(&top)).await; // one hub git write at a time on a repository: the turn snapshots (#1163) use the same index
     let r = git::run_ro(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
     // a detached HEAD: never committed onto (as before); kept off the branch, the change is recorded on refs/backplane/design/detached
     if (r.code != 0 || r.out.trim().is_empty()) && !off_branch { return Err("the main checkout is not on a branch".into()) }

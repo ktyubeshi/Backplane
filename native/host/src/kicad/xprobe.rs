@@ -108,6 +108,7 @@ pub fn probe_text(n: &Names, board_key: &str) -> String {
     let clean = |s: &str| s.replace([';', '\n', '\u{1}'], ",");
     if let Some(r) = n.first_part() {
         let mut t = format!("footprint {};ref={}", clean(&r), clean(&r));
+        if n.references.len() > 1 { t.push_str(";refs="); t.push_str(&n.references.join(",")); }
         if let Some(p) = n.pins.iter().find(|p| p.starts_with(&format!("{r}."))) { t.push_str(&format!(";pin={}", clean(p.split_once('.').map(|x| x.1).unwrap_or("")))); }
         return t
     }
@@ -451,7 +452,7 @@ mod tests {
 
     #[test] fn the_viewers_probe_for_names() {
         let part = Names { references: vec!["U3".into(), "R1".into()], ..Default::default() };
-        assert_eq!(probe_text(&part, "0|/p|/p/a.kicad_pcb"), "footprint U3;ref=U3");
+        assert_eq!(probe_text(&part, "0|/p|/p/a.kicad_pcb"), "footprint U3;ref=U3;refs=U3,R1");
         let pin = Names { pins: vec!["U3.4".into()], ..Default::default() };
         assert_eq!(probe_text(&pin, ""), "footprint U3;ref=U3;pin=4");
         let net = Names { nets: vec!["/SDA".into()], ..Default::default() };

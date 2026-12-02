@@ -585,6 +585,9 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
     let (mut sink,mut source)=socket.split();let mut last=tokio::time::Instant::now();let mut inflater:Option<wire::Inflater>=None;
     let mut heartbeat=tokio::time::interval(Duration::from_secs(10));
     let mut dock_watch: Option<(u64, Value)> = None;
+    // A restored picture can still show cached geometry. Its plot subscription belonged
+    // to the previous socket, and the presenter may remember the page as already watched.
+    let mut restore_plot = v.drawn.then(|| v.target.clone());
     let mut announce = false;
     let mut dock_probes = std::collections::BTreeMap::new();
     loop {
@@ -751,6 +754,7 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                             let mut request:Value=serde_json::from_str(command["text"].as_str().context("missing command text")?)?;
                             let rpc_id=request["id"].as_u64().context("missing RPC id")?;
                             let m=request["m"].as_str().unwrap_or("").to_string();ensure!(!m.starts_with("view.")&&rpc_id<(1<<47),"invalid product RPC");eprintln!("GPUI_LOG {{\"rpc_sent\":\"{m}\",\"thread\":{}}}",request["p"]["thread"]);
+                            if matches!(m.as_str(), "kicad.watch" | "kicad.watch.set") { restore_plot = None; }
                             if m == "kicad.watch.set" {
                                 dock_watch = Some((rpc_id, dock_watch_request(&request, &r["shown"]["thread"])));
                                 announce = true;
@@ -768,6 +772,14 @@ async fn session(config:&Config,commands:&mut mpsc::Receiver<Command>,queued:&mu
                         }
                     }
                     // a home move (or a link) sends the window elsewhere; what each open then drew, for the logs: its target, thread and how many messages
+                    if method == "view.open" && restore_plot.take().as_ref() == Some(&target) {
+                        let viewer = &r["shown"]["thread"]["viewer"];
+                        let drawing = |kind: &Value| matches!(kind.as_str(), Some("board" | "schematic" | "split" | "gerbers" | "3d"));
+                        if drawing(&viewer["open"]) || viewer["tiles"].as_object().is_some_and(|tiles| tiles.values().any(|tile| drawing(&tile["kind"]))) {
+                            let request = v.request("view.action", json!({"action":"view","value":"retry"}));
+                            sink.send(Message::Binary(wire::encode(&request).into())).await?;
+                        }
+                    }
                     if method=="view.open" {eprintln!("GPUI_LOG {{\"view_open\":{},\"thread\":{},\"messages\":{}}}",r["target"],r["shown"]["thread"]["id"],r["window"]["messageIds"].as_array().map_or(-1,|a|a.len() as i64));}
                     if r["nextTarget"].is_object(){eprintln!("GPUI_LOG {{\"next_target\":{}}}",r["nextTarget"]);v.target=r["nextTarget"].clone();v.view_id.clear();let request=v.request("view.open",json!({}));sink.send(Message::Binary(wire::encode(&request).into())).await?;}
                     else if let Some(cursor)=paged {

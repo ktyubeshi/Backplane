@@ -297,7 +297,7 @@ pub(super) fn select_refs(app: &mut Backplane, id: &str, refs: Value, activated:
     }
     let tid = crate::screens::attach::raw_id(app.data["thread"]["id"].as_str().unwrap_or("")).to_string();
     eprintln!("GPUI_LOG {}", json!({"event": "bom_select", "id": id, "refs": refs}));
-    let _ = app.tx.try_send(Command::Rpc("editor.kicad.select".into(), Secret(json!({"thread": tid, "references": refs, "zoom": true, "quick": true})), "xsel"));
+    let _ = app.tx.try_send(Command::Rpc("editor.kicad.select".into(), Secret(json!({"thread": tid, "project": app.screens.mgmt.project, "references": refs, "zoom": true, "quick": true})), "xsel"));
     if app.screens.kicad.is_none() { app.screens.xprobe.zoom = Some((String::new(), std::time::Instant::now())); }
     cx.notify();
 }

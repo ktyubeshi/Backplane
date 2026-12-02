@@ -342,7 +342,8 @@ pub fn groups_of_net(pcb: &str, sch: &str, net: &str) -> Vec<String> {
 /// board (and only U1C on the schematic).
 pub fn info_scan_any(t: &str, name: &str, values: &[String]) -> Vec<(u32, usize)> {
     let want: std::collections::HashSet<&str> = values.iter().map(String::as_str).collect();
-    let hit = |v: &str| want.contains(v) || (name == "ref" && (want.contains(ref_base(v)) || values.iter().any(|w| ref_base(w) == v)));
+    let bases: std::collections::HashSet<&str> = want.iter().map(|v| ref_base(v)).collect();
+    let hit = |v: &str| want.contains(v) || (name == "ref" && (want.contains(ref_base(v)) || bases.contains(v)));
     info_all(t).into_iter().filter(|p| field(p.2, name).map_or(false, hit)).map(|p| (p.0, p.1)).collect()
 }
 

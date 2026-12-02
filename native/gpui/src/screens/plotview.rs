@@ -757,7 +757,7 @@ pub fn probe_one(app: &mut Backplane, slot: usize, key: &str, card: &super::plot
     // (a pin or a symbol is its part; a wire, label or junction is its connection)
     let group = (!card.g.is_empty() && !card.src.is_empty() && !card.title.starts_with("pin") && !card.title.starts_with("symbol")).then(|| format!("{}\u{1}{}", card.src, card.g));
     // (a difference of Gerbers vs board is lit by its place: kicad/gerber/compare.rs)
-    for (name, value) in [("ref", get("ref").or_else(|| get("symbol"))), ("net", net), ("g", group), ("at", get("at"))] {
+    for (name, value) in [("ref", get("refs").or_else(|| get("ref")).or_else(|| get("symbol"))), ("net", net), ("g", group), ("at", get("at"))] {
         let Some(value) = value else { continue };
         let params = serde_json::json!({"key":key,"name":name,"value":value});
         if slot >= 3 { dock_request(app, slot, "light", params); }
@@ -826,7 +826,7 @@ pub fn bring_into_view(app: &mut Backplane, slot: usize) {
     let key = slot_key(app, slot).unwrap_or_default();
     let card = app.screens.pv(slot).card.clone().or_else(|| app.data["thread"]["viewer"]["probe"].as_str().and_then(super::plot::card));
     // a part by its reference; a place (Gerbers vs board's difference) by its `at`: asked again, framed when the answer comes
-    let r = card.and_then(|c| c.rows.iter().find(|x| x.0 == "ref" || x.0 == "symbol").map(|x| ("ref", x.1.clone())).or_else(|| c.rows.iter().find(|x| x.0 == "at").map(|x| ("at", x.1.clone())))).filter(|r| !r.1.is_empty());
+    let r = card.and_then(|c| c.rows.iter().find(|x| x.0 == "refs").or_else(|| c.rows.iter().find(|x| x.0 == "ref" || x.0 == "symbol")).map(|x| ("ref", x.1.clone())).or_else(|| c.rows.iter().find(|x| x.0 == "at").map(|x| ("at", x.1.clone())))).filter(|r| !r.1.is_empty());
     if let (Some((name, r)), false) = (r, key.is_empty()) {
         let params = serde_json::json!({"key":key,"name":name,"value":r});
         if slot >= 3 { dock_request(app, slot, "frame", params); }

@@ -21,6 +21,19 @@ pub const GIT_ENV: [(&str, &str); 12] = [("GIT_CONFIG_COUNT", "5"), ("GIT_CONFIG
 
 pub struct Ran { pub code: i32, pub out: String }
 
+// Only the detached design-record task sets this. Unrelated Git calls on the same hub stay quiet.
+tokio::task_local! { pub(crate) static DESIGN_ATTEMPT: u64; }
+
+pub(crate) async fn design_step<F: std::future::Future>(name: &str, work: F) -> F::Output {
+    let Ok(attempt) = DESIGN_ATTEMPT.try_with(|id| *id) else { return work.await };
+    let start = std::time::Instant::now();
+    eprintln!("design_commit: attempt={attempt} begin={name}");
+    let result = work.await;
+    eprintln!("design_commit: attempt={attempt} end={name} elapsed_ms={}", start.elapsed().as_millis());
+    result
+}
+
+
 /// P.Proc.run: `cmd args` in `cwd`, stdin closed (or fed `stdin`), stdout then stderr, code 127 when it cannot start.
 async fn spawn(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool) -> Ran { spawn_in(cmd, args, cwd, env, kill, write, None).await }
 async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool, stdin: Option<&[u8]>) -> Ran {
@@ -35,7 +48,9 @@ async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kil
     // a listed read on a copy must not refresh the real repository's index or take its lock while a live agent works there (git status would)
     if crate::copy::on() { c.env("GIT_OPTIONAL_LOCKS", "0"); }
     // the exit through proc::output (proc::wait): tokio's own output() waits for SIGCHLD once the pipes close, and a macOS hub that misses it waits for ever (#1108, #1110)
-    match crate::proc::output_in(&mut c, stdin).await {
+    let output = crate::proc::output_in(&mut c, stdin);
+    let output = if cmd == "git" { design_step(args.first().copied().unwrap_or("git"), output).await } else { output.await };
+    match output {
         Ok(o) => { let mut out = String::from_utf8_lossy(&o.stdout).into_owned(); out.push_str(&String::from_utf8_lossy(&o.stderr)); Ran { code: o.status.code().unwrap_or(1), out } }
         Err(e) => Ran { code: 127, out: e.to_string() },
     }
@@ -404,7 +419,7 @@ pub async fn repo_dirs(cwd: &str) -> String {
 }
 /// Git.show: a file as a commit has it (`git --git-dir G show OBJ`), None when it is not there.
 pub async fn show(gitdir: &str, obj: &str) -> Option<Vec<u8>> {
-    let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, "sh").args(["-c", "exec 2>/dev/null; git --git-dir=\"$1\" show \"$2\"", "sh", gitdir, obj]).current_dir("/").stdin(std::process::Stdio::null()).envs(GIT_ENV.iter().copied()).kill_on_drop(true).output().await.ok()?; // a pure read: killed with its future
+    let o = design_step("show", crate::proc::tokio_cmd(crate::proc::Kind::Local, "sh").args(["-c", "exec 2>/dev/null; git --git-dir=\"$1\" show \"$2\"", "sh", gitdir, obj]).current_dir("/").stdin(std::process::Stdio::null()).envs(GIT_ENV.iter().copied()).kill_on_drop(true).output()).await.ok()?; // a pure read: killed with its future
     if o.status.success() { Some(o.stdout) } else { None }
 }
 

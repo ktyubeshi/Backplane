@@ -401,17 +401,25 @@ impl Agents {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let me = self.clone();
         let th_s = th.to_string();
-        tokio::spawn(async move {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let attempt = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        eprintln!("design_commit: attempt={attempt} thread={th} trigger={why} started");
+        tokio::spawn(crate::files::git::DESIGN_ATTEMPT.scope(attempt, async move {
             let rec = kc::commit_design(&root, &body, &skip, push, off).await;
+            let ok = rec.is_ok();
+            let commit_ms = started.elapsed().as_millis();
             me.finish_design_record(&th_s, &root, &skip, rec).await;
+            eprintln!("design_commit: attempt={attempt} commit_ms={commit_ms} total_ms={} ok={ok}", started.elapsed().as_millis());
             let _ = done_tx.send(());
-        });
+        }));
         match tokio::time::timeout(limit, done_rx).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 self.say(th, "warn", "git", "Design files not committed to main: commit task stopped unexpectedly.".into()).await;
             }
             Err(_) => {
+                eprintln!("design_commit: attempt={attempt} caller_timeout_ms={}", limit.as_millis());
                 let secs = limit.as_secs_f64();
                 let secs_str = if secs >= 1.0 && secs.fract() == 0.0 { format!("{} s", secs as u64) } else { format!("{secs:.2} s") };
                 let prefix = if why == "save" { "Design files were saved, but committing to main" } else { "Committing design files to main" };

@@ -250,8 +250,23 @@ pub fn snap_msg(thread: &str, turn: u64, title: &str, when: &str) -> String {
 /// HEAD itself when clean.
 pub async fn snapshot(top: &str, thread: &str, reference: &str, msg: &str, off_branch: bool) -> Result<Snap, String> {
     if crate::copy::on() { return Err("a hub on a copy takes no snapshots".into()) }
-    let _l = repo_lock(top).await;
-    git::with_safe(top, snapshot_held(top, thread, reference, msg, off_branch)).await
+    // Retries may use the same ref while an earlier timed-out attempt is still running.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let attempt = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let trace = std::env::var("BACKPLANE_HUB_TIMING").is_ok_and(|v| !v.is_empty() && v != "0");
+    let started = std::time::Instant::now();
+    if trace { eprintln!("snapshot: attempt={attempt} ref={reference} waiting for repo lock"); }
+    let lock = repo_lock(top).await;
+    let acquired = std::time::Instant::now();
+    let wait_ms = (acquired - started).as_millis();
+    if trace { eprintln!("snapshot: attempt={attempt} acquired repo lock wait_ms={wait_ms}"); }
+    let result = git::with_safe(top, snapshot_held(top, thread, reference, msg, off_branch)).await;
+    let work_ms = acquired.elapsed().as_millis();
+    drop(lock);
+    if trace || started.elapsed() >= std::time::Duration::from_secs(5) {
+        eprintln!("snapshot: attempt={attempt} ref={reference} wait_ms={wait_ms} work_ms={work_ms} ok={}", result.is_ok());
+    }
+    result
 }
 /// `snapshot`, its repository locked and its safe environment read once.
 async fn snapshot_held(top: &str, thread: &str, reference: &str, msg: &str, off_branch: bool) -> Result<Snap, String> {

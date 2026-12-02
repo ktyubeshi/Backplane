@@ -427,6 +427,16 @@ impl Backplane {
             && !key.as_deref().is_some_and(|k| self.screens.plots.watches(k)) { return; }
         if !key.as_deref().is_some_and(crate::viewers::solid::is_solid_key) {
             if let Err(e) = self.screens.plot.receive(&bytes) { eprintln!("GPUI_LOG {{\"plot\":\"{e}\"}}"); }
+            else if let Some(key) = key {
+                // Piece indices belong to the delivered frame, including after a reconnect.
+                let prefix = format!("{key}\u{1}");
+                for pv in self.screens.plots.mounted() {
+                    if pv.probe_at.starts_with(&prefix) && pv.probe_at.len() > prefix.len() {
+                        pv.probe_at.clear();
+                        pv.lit.clear();
+                    }
+                }
+            }
             return;
         }
         // The socket watch is keyed by source. Split and the standalone 3D page
