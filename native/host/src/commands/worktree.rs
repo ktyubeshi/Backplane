@@ -4,6 +4,7 @@
 //! kicad/canonical.rs); or the thread works in the project folder.
 //! Runs after the thread is committed and logs what the server's job reports: `WorktreeSet` / `WorktreeSkipped` and a note.
 //! Nothing here runs on a copy of a log (it writes git).
+use crate::git_read;
 use crate::{files::git::{self, Ran, SAFE}, hub::Hub};
 use serde_json::json;
 use std::sync::Arc;
@@ -41,28 +42,25 @@ perl -0ne 'chomp; print \"$_\\0\" unless m{-backups/|\\.lck$|fp-info-cache$|_aut
 xargs -0 sh -c 'd=$1; shift; for p do if [ -e \"$d/$p\" ] || [ -L \"$d/$p\" ]; then git -C \"$d\" add -N -f -- \"$p\" || exit; fi; done' sh \"$2\" < \"$d/track\"";
 
 fn err(r: &Ran) -> String { format!("error: {}", r.out.trim()) }
-fn sub(prefix: &str) -> &str { prefix.strip_suffix('/').unwrap_or(prefix) }
-fn is_tree(r: &Ran) -> bool { r.code == 0 && r.out.trim() == "tree" }
+async fn is_tree(top: &str, rev: &str, prefix: &str) -> bool {
+    git_read::object_header(top, &format!("{rev}:{prefix}")).await.is_some_and(|h| h.kind == gix::object::Kind::Tree)
+}
 
 /// Git.thread_wt: the thread's directory, "skip: <why>" when there is no repository to branch, or "error: ...".
 pub async fn thread_wt(cwd: &str, carry: bool, branch: &str, onto: &str) -> String {
     let b = sanitize(branch);
-    let r = git::run_ro(cwd, &["rev-parse", "--show-toplevel"]).await;
-    let top = if r.code == 0 { r.out.trim().to_string() } else { String::new() };
-    if top.is_empty() { return "skip: not a git repository".into() }
-    let r = git::run_ro(cwd, &["rev-parse", "--show-prefix"]).await; if r.code != 0 { return err(&r) }
-    let prefix = r.out.trim().to_string();
+    let Ok(top) = git_read::top(cwd).await else { return "skip: not a git repository".into() };
+    let prefix = match git_read::prefix(cwd).await { Ok(prefix) => prefix, Err(e) => return format!("error: {e}") };
     // a folder inside another repository that does not track it (ignored, or never added) is no part of it: a worktree of that repository would not have it
-    if !prefix.is_empty() && !is_tree(&git::run_ro(&top, &["cat-file", "-t", &format!("HEAD:{}", sub(&prefix))]).await) { return format!("skip: not a git repository (inside {top}, which does not track it)") }
-    if git::run_ro(cwd, &["rev-parse", "--verify", "-q", "HEAD"]).await.code != 0 { return "skip: no commit yet".into() }
+    if !prefix.is_empty() && !is_tree(&top, "HEAD", &prefix).await { return format!("skip: not a git repository (inside {top}, which does not track it)") }
+    if git_read::revision(cwd, "HEAD").await.is_err() { return "skip: no commit yet".into() }
     // Git.exclude: /.backplane/ in the repository's info/exclude, once
-    let r = git::run_ro(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await; if r.code != 0 { return err(&r) }
-    let common = r.out.trim().to_string();
+    let common = match git_read::common_dir(&top).await { Ok(dir) => dir, Err(e) => return format!("error: {e}") };
     let r = git::proc("sh", &["-c", EXCLUDE, "sh", &common], &top, &[]).await; if r.code != 0 { return err(&r) }
     // A named base (an Improvements send): that LOCAL branch and nothing else: no fetch, no origin default, no carried work; a base that is not there is an error, never main
     if !onto.is_empty() {
-        let r = git::run_ro(&top, &["rev-parse", "--verify", "-q", &format!("refs/heads/{onto}^{{commit}}")]).await;
-        if r.code != 0 { return format!("error: base branch {onto} does not exist") }
+        let r = git_read::revision(&top, &format!("refs/heads/{onto}^{{commit}}")).await;
+        if r.is_err() { return format!("error: base branch {onto} does not exist") }
     }
     // Git.upstream: origin's default branch, fetched first; "" (HEAD) when there is no origin or uncommitted work is carried
     let script = format!("{SAFE}{UPSTREAM}");
@@ -70,16 +68,14 @@ pub async fn thread_wt(cwd: &str, carry: bool, branch: &str, onto: &str) -> Stri
     let mut base = if r.code == 0 { r.out.trim().to_string() } else { String::new() };
     // a subdirectory project may only exist on the checked-out branch
     if onto.is_empty() && !base.is_empty() && !prefix.is_empty() {
-        let r = git::run_ro(&top, &["cat-file", "-t", &format!("{base}:{}", sub(&prefix))]).await;
-        if !is_tree(&r) {
-            let h = git::run_ro(&top, &["cat-file", "-t", &format!("HEAD:{}", sub(&prefix))]).await;
-            if is_tree(&h) { base = String::new() } else { return format!("error: project directory {} is not a directory in {base} or HEAD", sub(&prefix)) }
+        if !is_tree(&top, &base, &prefix).await {
+            if is_tree(&top, "HEAD", &prefix).await { base = String::new() } else { return format!("error: project directory {prefix} is not a directory in {base} or HEAD") }
         }
     }
     let path = format!("{top}/.backplane/worktrees/{}", b.replace('/', "-"));
     let mut args = vec!["worktree", "add", "--no-track", "-b", b.as_str(), path.as_str()]; if !base.is_empty() { args.push(&base) }
     let r = git::run(&top, &args).await; if r.code != 0 { return err(&r) }
-    let cwd_out = if prefix.is_empty() { path.clone() } else { format!("{path}/{}", sub(&prefix)) };
+    let cwd_out = if prefix.is_empty() { path.clone() } else { format!("{path}/{prefix}") };
     if carry && onto.is_empty() {
         let script = format!("{SAFE}{CARRY}");
         let r = git::proc("sh", &["-c", &script, "sh", &top, &path], &top, &[]).await; if r.code != 0 { return err(&r) }
@@ -133,7 +129,7 @@ pub fn spawn_with(copy: bool, hub: Arc<Hub>, fold: Arc<tokio::sync::Mutex<super:
     if crate::agents::folder_gone(&root, &root).is_some() { return }
     tokio::spawn(async move {
         let mut opts = opts;
-        if opts.base.is_empty() && !opts.prefer.is_empty() && !copy && git::run_ro(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}^{{commit}}", opts.prefer)]).await.code == 0 { opts.base = opts.prefer.clone() }
+        if opts.base.is_empty() && !opts.prefer.is_empty() && !copy && git_read::revision(&root, &format!("refs/heads/{}^{{commit}}", opts.prefer)).await.is_ok() { opts.base = opts.prefer.clone() }
         let named = !opts.base.is_empty();
         let carry = mode != "fork" && !named && { let r = root.clone(); tokio::task::spawn_blocking(move || hardware(&r)).await.unwrap_or(false) };
         let branch = if sanitize(&opts.branch).is_empty() { temp_branch(seed(&th)) } else { opts.branch.clone() };

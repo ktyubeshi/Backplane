@@ -4,6 +4,7 @@
 //! normal way. One writer per board or schematic: each has a named lock (locks.rs), gated on the
 //! hub's KiCad and file writes, released at the turn's end, and freed from a holder that sits idle
 //! or is gone (a crash). The setting `kicad.main.<thread>` = "on" marks a thread that works this way.
+use crate::git_read;
 use super::{lockrec::Party, lines::{hub_id, s}, now_s, Agents};
 use crate::files::kicad::canonical as kc;
 use serde_json::{json, Value};
@@ -612,7 +613,7 @@ impl Agents {
         let (wt, branch) = { let w = self.world().await; w.threads.get(th).map(|t| (t.worktree.clone(), t.branch.clone())).unwrap_or_default() };
         if wt.is_empty() || std::path::Path::new(&wt).is_dir() || kc::split_worktree(&wt).is_none() { return }
         let main = kc::main_of(&wt);
-        let top = crate::files::git::run_ro(&main, &["rev-parse", "--show-toplevel"]).await.out.trim().to_string();
+        let top = git_read::top(&main).await.unwrap_or_default();
         let wtop = kc::split_worktree(&wt).map(|(m, r)| { let first = r.split('/').next().unwrap_or(""); format!("{m}/.backplane/worktrees/{first}") }).unwrap_or_default();
         if top.is_empty() || wtop.is_empty() { return }
         let _ = crate::files::git::run(&top, &["worktree", "prune"]).await;
