@@ -522,6 +522,9 @@ pub async fn design_losses(top: &str, reference: &str) -> Vec<String> {
 /// The design files that differ on disk from a snapshot (repo-relative, added and removed ones too): what a review must not have changed.
 pub async fn review_changes(top: &str, reference: &str) -> Vec<String> {
     let Ok(now) = sn::tree_now(top, "review").await else { return vec![] };
+    if let Ok(paths) = git_read::changed_files(top, reference, &now).await {
+        return paths.into_iter().filter(|p| kc::is_design(p)).collect()
+    }
     let r = crate::files::git::run_ro(top, &["diff", "--name-only", "-z", "--no-renames", reference, &now, "--"]).await;
     r.out.split('\0').filter(|p| !p.is_empty() && kc::is_design(p)).map(str::to_string).collect()
 }

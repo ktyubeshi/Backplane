@@ -151,3 +151,61 @@ async fn status_matches_git_with_index_worktree_and_upstream_changes() {
     git_at(&tmp, &["mv", "tracked", "renamed"]);
     compare(cwd).await;
 }
+
+#[tokio::test]
+async fn clean_tree_checks_staged_untracked_and_hidden_changes() {
+    let root = crate::plat::tmp::dir("snapshot-tree");
+    let cwd = root.to_str().unwrap();
+    git_at(&root, &["init", "-q"]);
+    fs::write(root.join("a"), "original").unwrap();
+    git_at(&root, &["add", "."]);
+    git_at(&root, &["commit", "-qm", "baseline"]);
+    let tree = git_at(&root, &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(status::clean_tree(cwd).await.as_deref(), Some(tree.trim()));
+
+    fs::write(root.join("new"), "untracked").unwrap();
+    assert!(status::clean_tree(cwd).await.is_none());
+    git_at(&root, &["add", "new"]);
+    assert!(status::clean_tree(cwd).await.is_none());
+    let staged = git_at(&root, &["write-tree"]);
+    assert_eq!(
+        changed_files(cwd, tree.trim(), staged.trim())
+            .await
+            .unwrap(),
+        ["new"]
+    );
+    git_at(&root, &["commit", "-qm", "added"]);
+    git_at(&root, &["update-index", "--assume-unchanged", "a"]);
+    fs::write(root.join("a"), "changed on disk").unwrap();
+    assert!(status::clean_tree(cwd).await.is_none());
+    let captured = crate::files::git::snapshot(cwd, "guard").await.unwrap();
+    assert_eq!(
+        git_at(&root, &["show", &format!("{captured}:a")]),
+        "changed on disk"
+    );
+    assert_eq!(git_at(&root, &["show", ":a"]), "original");
+}
+
+#[tokio::test]
+async fn design_step_checks_only_design_files_against_the_last_capture() {
+    let root = crate::plat::tmp::dir("design-step-status");
+    let cwd = root.to_str().unwrap();
+    git_at(&root, &["init", "-q"]);
+    fs::create_dir(root.join("sub")).unwrap();
+    let reference = "refs/backplane/checkpoints/dGg/steps";
+    assert!(status::design_step_unchanged(cwd, "dGg".into()).await);
+    for name in ["sub/demo.kicad_sch", "sub/top.PcbDoc"] {
+        fs::write(root.join(name), "design").unwrap();
+        assert!(
+            !status::design_step_unchanged(cwd, "dGg".into()).await,
+            "{name}"
+        );
+        git_at(&root, &["add", name]);
+    }
+    git_at(&root, &["commit", "-qm", "design"]);
+    git_at(&root, &["update-ref", reference, "HEAD"]);
+    fs::write(root.join("code.py"), "pass").unwrap();
+    assert!(status::design_step_unchanged(cwd, "dGg".into()).await);
+    fs::remove_file(root.join("sub/demo.kicad_sch")).unwrap();
+    assert!(!status::design_step_unchanged(cwd, "dGg".into()).await);
+}

@@ -185,6 +185,9 @@ async fn big_files(top: &str) -> Vec<String> {
 /// The work tree as a tree id, through a private index seeded from the real one (its stat cache saves rehashing): every file but the
 /// ignored and the huge (a huge one HEAD has keeps HEAD's copy). Answers (tree, huge files left out).
 async fn work_tree(top: &str, tag: &str) -> Result<(String, Vec<String>), String> {
+    if let Some(tree) = git_read::status::clean_tree(top).await {
+        return Ok((tree, big_files(top).await))
+    }
     let gd = git_read::git_dir(top).await?;
     // The private index stays between snapshots (`first` is the only one-off): its entries carry the stat data of what `add` hashed, so the next
     // snapshot hashes only what changed since, not every file of the folder (a seeded copy of the real index has no stat data: every file read again).
@@ -192,8 +195,7 @@ async fn work_tree(top: &str, tag: &str) -> Result<(String, Vec<String>), String
     let idx = format!("{gd}/backplane-snap-{}.index", if keep { "turn" } else { tag });
     let fail = |e: String| { if keep { let _ = std::fs::remove_file(&idx); } e }; // a failed one is made again from the real index next time
     if !keep || !Path::new(&idx).exists() {
-        let seed = git::proc("sh", &["-c", &format!("{}bp_safe; {}", git::SAFE, include_str!("scripts/index_seed.sh")), "sh", &idx], top, &[]).await;
-        if seed.code != 0 { let _ = std::fs::remove_file(&idx); }
+        git::index_seed(top, &idx).await.map_err(fail)?;
         if !Path::new(&idx).exists() { ok(g(top, Some(&idx), &["read-tree", "--empty"]).await, "read-tree")?; }
     }
     ok(g(top, Some(&idx), &["add", "-A", "--", "."]).await, "add").map_err(fail)?;

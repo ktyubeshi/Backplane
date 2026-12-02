@@ -112,8 +112,7 @@ async fn version_ok(hub: &Arc<Hub>, cwd: &str, p: &str) -> bool {
     if !commit_word(field(p, 2)) { return false }
     let gd = field(p, 1);
     if gd == format!("{cwd}/.backplane/history.git") || super::kicad::known_root(hub, cwd, p).await { return true }
-    let own = sh_ro("exec 2>/dev/null\ncd \"$1\" || exit 1\ncd \"$(git rev-parse --git-common-dir)\" && pwd", &[cwd], "/").await;
-    own.code == 0 && own.out.trim() == gd
+    crate::git_read::common_dir(cwd).await.is_ok_and(|dir| dir == gd)
 }
 
 // BOMs
