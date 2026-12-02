@@ -94,6 +94,28 @@ pub async fn prefix(cwd: &str) -> Result<String, String> {
         .map(|s| s.trim_end_matches('/').into())
 }
 
+/// History labels use the spelling of the directory the user opened, including
+/// a symlink to the project. The object directory must be the common one.
+pub async fn history_dirs(cwd: &str) -> Result<String, String> {
+    let opened = crate::git_object::native_path(cwd);
+    query(cwd, move |repo, real| {
+        let top = checkout(repo, real)?;
+        let depth = real.strip_prefix(top)?.components().count();
+        let logical = opened
+            .ancestors()
+            .nth(depth)
+            .filter(|p| crate::plat::fs::canonicalize(p).is_ok_and(|p| p == top))
+            .unwrap_or(top);
+        let common = crate::plat::fs::canonicalize(repo.common_dir())?;
+        Ok(format!(
+            "{}\n{}\n",
+            crate::plat::fs::script_path(&common),
+            crate::plat::fs::script_path(logical)
+        ))
+    })
+    .await
+}
+
 pub async fn git_dir(cwd: &str) -> Result<String, String> {
     if let Ok(dir) = query(cwd, |repo, _| {
         Ok(crate::plat::fs::script_path(repo.git_dir()))
@@ -245,6 +267,36 @@ pub async fn refs(cwd: &str, prefix: String) -> Result<Vec<(String, String)>, St
         .filter_map(|l| l.split_once(' '))
         .map(|(name, id)| (name.to_owned(), id.to_owned()))
         .collect())
+}
+
+/// File names in a tree-to-tree diff, including both sides of a rename.
+pub async fn changed_files(cwd: &str, from: &str, to: &str) -> Result<Vec<String>, String> {
+    let (from, to) = (from.to_owned(), to.to_owned());
+    query(cwd, move |repo, _| {
+        let old = repo
+            .rev_parse_single(from.as_str())?
+            .object()?
+            .peel_to_tree()?;
+        let new = repo
+            .rev_parse_single(to.as_str())?
+            .object()?
+            .peel_to_tree()?;
+        if old.id == new.id {
+            return Ok(Vec::new());
+        }
+        let mut options = gix::diff::Options::default();
+        options.track_path().track_rewrites(None);
+        let mut paths = Vec::new();
+        for change in repo.diff_tree_to_tree(&old, &new, options)? {
+            if !change.entry_mode().is_tree() || !change.source_entry_mode_and_id().0.is_tree() {
+                paths.push(change.location().to_str()?.to_owned());
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    })
+    .await
 }
 
 pub async fn tree_files(cwd: &str, spec: &str) -> Result<Vec<String>, String> {

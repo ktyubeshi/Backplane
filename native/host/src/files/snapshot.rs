@@ -513,6 +513,9 @@ async fn run_full_add(top: &str, idx: &str, big: &[String]) -> Result<(), String
 /// The work tree as a tree id, through a private index seeded from the real one (its stat cache saves rehashing): every file but the
 /// ignored and the huge (a huge one HEAD has keeps HEAD's copy). Answers (tree, huge files left out).
 async fn work_tree(top: &str, tag: &str) -> Result<(String, Vec<String>), String> {
+    if let Some(tree) = git_read::status::clean_tree(top).await {
+        return Ok((tree, big_files(top).await))
+    }
     let gd = git_dir_fast(top).await?;
     let keep = tag != "first";
     let idx = format!("{gd}/backplane-snap-{}.index", if keep { "turn" } else { tag });
@@ -598,28 +601,26 @@ async fn snapshot_held(
 ) -> Result<Snap, String> {
     let t_st0 = std::time::Instant::now();
     let gd = git_dir_fast(top).await?;
-    let status_idx = prepare_status_index(&gd, split_index);
-    let st_ran = if let Some(ref si) = status_idx {
-        git::run_ro_env(
-            top,
-            &["-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"],
-            &[("GIT_INDEX_FILE", si.as_str())],
-        ).await
+    let clean = if split_index { None } else { git_read::status::clean_head(top).await };
+    let (st, status_idx) = if let Some(head) = clean {
+        (RepoStatus { head: head.commit, on_branch_head: head.on_branch, ..Default::default() }, None)
     } else {
-        git::run_ro_env(
+        let status_idx = prepare_status_index(&gd, split_index);
+        let env = match status_idx.as_deref() {
+            Some(si) => ("GIT_INDEX_FILE", si),
+            None => ("GIT_OPTIONAL_LOCKS", "0"),
+        };
+        let ran = git::run_ro_env(
             top,
             &["-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"],
-            &[("GIT_OPTIONAL_LOCKS", "0")],
-        ).await
+            &[env],
+        ).await;
+        if ran.code != 0 {
+            return snapshot_held_fallback(top, thread, reference, msg, off_branch, owned_repo).await;
+        }
+        (parse_status_v2(&ran.out), status_idx)
     };
     let t_st = t_st0.elapsed();
-
-    if st_ran.code != 0 {
-        // Fallback when `git status` fails unexpectedly (e.g. unusual repo state).
-        return snapshot_held_fallback(top, thread, reference, msg, off_branch, owned_repo).await;
-    }
-
-    let st = parse_status_v2(&st_ran.out);
     let mine = owned_repo && !off_branch;
     let on_branch = mine && st.on_branch_head;
     let t_big0 = std::time::Instant::now();
