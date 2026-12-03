@@ -57,14 +57,12 @@ fn field(p: &str, i: usize) -> &str { p.split('\t').nth(i).unwrap_or("") }
 pub const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Run `c` and say whether it exited 0 within `limit`; past it the child is killed and the answer is no.
 pub fn succeeds_within(mut c: std::process::Command, limit: std::time::Duration) -> bool {
-    use process_wrap::std::*;
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let mut tree = CommandWrap::from(c);
     #[cfg(windows)]
-    tree.wrap(CreationFlags(crate::plat::proc::NO_WINDOW)).wrap(JobObject);
+    let child = git::spawn_windows_tree(c);
     #[cfg(unix)]
-    tree.wrap(ProcessGroup::leader());
-    let Ok(mut child) = tree.spawn() else { return false };
+    let child = process_wrap::std::CommandWrap::from(c).wrap(process_wrap::std::ProcessGroup::leader()).spawn();
+    let Ok(mut child) = child else { return false };
     #[cfg(unix)]
     let group = child.id();
     let start = std::time::Instant::now();

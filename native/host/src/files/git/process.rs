@@ -1,5 +1,8 @@
 //! Lifetime of Git commands with a deadline. The process tree is created before the
 //! program can launch helpers. A timed-out history job waits for cleanup before retry.
+#[cfg(windows)]
+use process_wrap::std::ChildWrapper;
+#[cfg(unix)]
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use std::{
     future::Future,
@@ -89,21 +92,29 @@ pub(super) async fn output(
         Stdio::null()
     });
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut tree = CommandWrap::from(command);
-    tree.wrap(KillOnDrop);
-    #[cfg(windows)]
-    tree.wrap(process_wrap::tokio::CreationFlags(
-        crate::plat::proc::NO_WINDOW,
-    ))
-    .wrap(process_wrap::tokio::JobObject);
     #[cfg(unix)]
-    tree.wrap(process_wrap::tokio::ProcessGroup::leader());
-    let guard = TreeGuard {
-        child: tree.spawn()?,
-        armed: true,
-    };
+    let child = CommandWrap::from(command)
+        .wrap(KillOnDrop)
+        .wrap(process_wrap::tokio::ProcessGroup::leader())
+        .spawn()?;
+    #[cfg(windows)]
+    let child = spawn_windows_tree(command.into_std())?;
+    let mut guard = TreeGuard { child, armed: true };
     #[cfg(unix)]
     let group = guard.child.id().expect("just spawned");
+
+    let stdin = guard.child.stdin().take();
+    let stdout = guard.child.stdout().take().expect("piped stdout");
+    let stderr = guard.child.stderr().take().expect("piped stderr");
+    #[cfg(windows)]
+    let (stdin, stdout, stderr) = {
+        use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+        (
+            stdin.map(ChildStdin::from_std).transpose()?,
+            ChildStdout::from_std(stdout)?,
+            ChildStderr::from_std(stderr)?,
+        )
+    };
     let input = input.map(<[u8]>::to_vec);
     let (mut result, receive) = oneshot::channel();
     tokio::spawn(async move {
@@ -111,7 +122,6 @@ pub(super) async fn output(
         let _index = index;
         let mut guard = guard;
         let child = &mut guard.child;
-        let stdin = child.stdin().take();
         let feed_input = async move {
             if let (Some(mut pipe), Some(data)) = (stdin, input) {
                 // Like proc::output_in, use the exit status if the child closes stdin early.
@@ -119,19 +129,31 @@ pub(super) async fn output(
             }
             Ok::<(), io::Error>(())
         };
-        let mut stdout = child.stdout().take().expect("piped stdout");
-        let mut stderr = child.stderr().take().expect("piped stderr");
+        let (mut stdout, mut stderr) = (stdout, stderr);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let finished = tokio::select! {
             biased;
             _ = result.closed() => None,
             finished = async {
-                tokio::try_join!(wait_tree(&mut **child), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), feed_input)
+                let pipes = async {
+                    tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), feed_input)
+                };
+                #[cfg(unix)]
+                {
+                    tokio::try_join!(wait_tree(&mut **child), pipes).map(|(status, _)| status)
+                }
+                #[cfg(windows)]
+                {
+                    // The job normally exits as its pipes close. Only poll while there
+                    // are still processes in it, including helpers that closed their pipes.
+                    pipes.await?;
+                    wait_tree(&mut **child).await
+                }
             } => Some(finished),
         };
         match finished {
-            Some(Ok((status, _, _, ()))) => {
+            Some(Ok(status)) => {
                 let _ = result.send(Ok(Output {
                     status,
                     stdout: out,
@@ -166,10 +188,46 @@ impl Drop for TreeGuard {
     }
 }
 
+// Assign the suspended child to its kill-on-close job before it can launch helpers.
+// Resume only its primary thread, using the handle returned by process creation.
+// The JobObject wrapper's default resume path enumerates all system threads.
+#[cfg(windows)]
+pub(crate) fn spawn_windows_tree(
+    command: std::process::Command,
+) -> io::Result<Box<dyn ChildWrapper>> {
+    use process_wrap::std::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+    use std::os::windows::{io::AsRawHandle, process::ChildExt};
+    use windows_sys::Win32::System::Threading::{ResumeThread, CREATE_SUSPENDED};
+
+    let child = CommandWrap::from(command)
+        .wrap(CreationFlags(
+            crate::plat::proc::NO_WINDOW | CREATE_SUSPENDED,
+        ))
+        .wrap(JobObject)
+        .wrap(KillOnDrop)
+        .spawn()?;
+    let leader = child.try_inner_child().expect("spawned std child");
+    // Undo our one suspension. A concurrent suspension belongs to its owner.
+    if unsafe { ResumeThread(leader.main_thread_handle().as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error()); // KillOnDrop terminates and waits for the job.
+    }
+    Ok(child)
+}
+
+#[cfg(windows)]
+async fn wait_tree(child: &mut dyn ChildWrapper) -> io::Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[cfg(unix)]
 async fn wait_tree(child: &mut dyn ChildWrapper) -> io::Result<std::process::ExitStatus> {
     // ProcessGroup wraps the Tokio child directly. Poll its leader through the hub's
     // SIGCHLD-independent wait, then let the wrapper finish waiting for the group.
-    #[cfg(unix)]
     if let Some(leader) =
         (child.inner_mut() as &mut dyn std::any::Any).downcast_mut::<tokio::process::Child>()
     {
@@ -254,6 +312,26 @@ mod tests {
         }
         // The lock stays held until the process exits.
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn short_lived_git_probes_start_under_concurrent_load() {
+        let limit = Duration::from_secs(10);
+        for _ in 0..8 {
+            let sync_probe = tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new("git");
+                cmd.arg("--version");
+                crate::files::rv::succeeds_within(cmd, limit)
+            });
+            let (before_turn, history) =
+                tokio::join!(git::probe_git_cmd("git", limit, true, false), sync_probe);
+            assert!(
+                matches!(&before_turn, git::GitProbe::Ok { version } if !version.is_empty()),
+                "{before_turn:?}"
+            );
+            assert!(history.unwrap(), "synchronous history probe failed");
+        }
     }
 
     #[tokio::test]
