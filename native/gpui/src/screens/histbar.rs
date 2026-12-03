@@ -51,6 +51,16 @@ pub fn shown(c: &Cmp) -> String {
     match c.mode { 0 => c.old.clone(), 2 => c.new.clone(), _ if c.bits != 0 => format!("diff\n{}\n{}\n{}", c.old, c.new, c.bits), _ => format!("diff\n{}\n{}", c.old, c.new) }
 }
 
+/// A plot key is kind|root|source. A history watch replaces the whole source,
+/// including an explicitly opened board or sheet.
+pub fn history_key(base: &str, source: &str) -> Option<String> {
+    let mut fields = base.splitn(3, '|');
+    let kind = fields.next()?;
+    let root = fields.next()?;
+    fields.next()?;
+    Some(format!("{kind}|{root}|{source}"))
+}
+
 /// The bar's state. `at`: the step on show (an index into the track), none for the live file; `diff`: Highlight edits (a step shows as its
 /// edits on the step before, not as the file it left); `asked`: the thread and viewer key the track was asked for; `sig`: the thread's step rows
 /// last seen in a picture (a new one asks again).
@@ -121,10 +131,10 @@ pub fn retry_watch(app: &mut Backplane) -> Option<bool> {
 }
 /// Show the comparison (None: put it away and watch the file itself again).
 pub fn set(app: &mut Backplane, c: Option<Cmp>) {
-    let Some((kind, _, _, own)) = open_file(app) else { return };
+    let Some((_, _, _, own)) = open_file(app) else { return };
     let bits = crate::viewers::layers::bits(&app.data["thread"]["viewer"]);
     let c = c.map(|c| Cmp { bits, ..c });
-    let path = match &c { Some(c) => shown(c), None => if kind == "board" { String::new() } else { own } };
+    let path = match &c { Some(c) => shown(c), None => own };
     // (the camera stays: versions of one file share its family, so the canvas keeps its view from step to step, as 0.14's merged scene did)
     app.screens.plots[0].compare = c; app.screens.plots[0].menu = 0;
     if app.screens.plots[0].compare.is_none() { app.screens.plots[0].hist.at = None; app.screens.plots[0].hist.playing = false; }
@@ -528,6 +538,15 @@ mod tests {
         assert!(same_file(k, "0|/p|", "0|/p|git\t/p/.git\tc1\t2\t/p/b.kicad_pcb")); assert!(same_file(k, "0|/p|diff\nA\nB", "0|/p|"));
         assert!(!same_file(k, "0|/p|/p/other.kicad_pcb", "0|/p|"), "another board of the project is not kept"); assert!(!same_file(k, "0|/q|", "0|/p|"), "nor another project's");
         assert!(!same_file("", "x", "y"));
+    }
+    #[test]
+    fn history_watch_replaces_the_source_of_an_explicit_plot_key() {
+        let source = "git\tC:/project/.git\trev\t10\tC:/project/front.kicad_pcb";
+        for base in ["0|C:/project|", "0|C:/project|C:\\project\\front.kicad_pcb"] {
+            assert_eq!(history_key(base, source), Some(format!("0|C:/project|{source}")));
+        }
+        let diff = "diff\nold\nnew";
+        assert_eq!(history_key("1|/p|/p/sheet.kicad_sch", diff), Some(format!("1|/p|{diff}")));
     }
     #[test] fn the_arrows_go_as_0_14s_did() {
         assert_eq!(back(None, 3), Some(2), "from live, back is the newest step"); assert_eq!(back(Some(2), 3), Some(1)); assert_eq!(back(Some(0), 3), Some(0)); assert_eq!(back(None, 0), None);
