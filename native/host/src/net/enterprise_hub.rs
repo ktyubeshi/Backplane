@@ -1,6 +1,6 @@
 //! Native Backplane Enterprise integration for Remote VMs (remote hubs):
 //! PKCE browser sign-in or token entry, `<home>/secrets/enterprise.json` atomic
-//! 0600 storage, supervised `bp-ent-relay desktop-bridge` tunnel lifecycle,
+//! 0600 storage, supervised `backplane cloud connect` tunnel lifecycle,
 //! per-VM vault secret grants, and `Settings -> Machines` rows.
 
 use crate::api::{Caller, Fut, RpcHandler};
@@ -41,6 +41,8 @@ struct CredFile {
 pub struct VmSummary {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     pub state: String,
     pub tunnel_state: String,
     pub region: String,
@@ -97,6 +99,7 @@ struct State {
     login: Option<PendingLogin>,
     bridge: Option<BridgeProcess>,
     next_bridge_gen: u64,
+    autolink: super::enterprise_autolink::AutolinkState,
     note: String,
     err: String,
 }
@@ -118,6 +121,14 @@ pub fn shared() -> Arc<Shared> {
 }
 
 impl Shared {
+    pub(crate) fn with_autolink<R>(
+        &self,
+        f: impl FnOnce(&mut super::enterprise_autolink::AutolinkState) -> R,
+    ) -> R {
+        let mut g = self.st.lock().unwrap();
+        f(&mut g.autolink)
+    }
+
     /// Sanitized JSON published under `hub.info["enterprise"]`.
     /// Never includes bearer tokens, PKCE verifiers, or secret values.
     pub fn view(&self) -> Value {
@@ -128,7 +139,7 @@ impl Shared {
             .and_then(|id| g.vm_grants.get(id))
             .cloned()
             .unwrap_or_default();
-        json!({
+        let mut out = json!({
             "signedIn": g.signed_in,
             "url": g.url,
             "org": g.org,
@@ -149,7 +160,11 @@ impl Shared {
             })),
             "note": g.note,
             "err": g.err,
-        })
+        });
+        if let Some(al) = super::enterprise_autolink::view_value(&g.autolink) {
+            out["autolink"] = al;
+        }
+        out
     }
 
     pub async fn publish(&self, hub: &Arc<Hub>) {
@@ -200,7 +215,7 @@ pub fn install(hub: &Arc<Hub>) {
     install_with(hub, shared());
 }
 
-fn install_with(hub: &Arc<Hub>, sh: Arc<Shared>) {
+pub(crate) fn install_with(hub: &Arc<Hub>, sh: Arc<Shared>) {
     hub.register_rpc(Arc::new(Rpc(sh.clone())));
     if let Ok(Some((url, _))) = read_credentials(&hub.cfg.home) {
         {
@@ -213,6 +228,7 @@ fn install_with(hub: &Arc<Hub>, sh: Arc<Shared>) {
         tokio::spawn(async move {
             s.publish(&h).await;
             if !copy::on() {
+                super::enterprise_autolink::ensure_started(&h, &s).await;
                 let _ = refresh_account(&h, &s).await;
                 s.publish(&h).await;
             }
@@ -265,6 +281,90 @@ fn secret_path(home: &Path) -> PathBuf {
     home.join("secrets").join("enterprise.json")
 }
 
+pub(crate) fn secret_path_pub(home: &Path) -> PathBuf {
+    secret_path(home)
+}
+
+pub(crate) fn read_credentials_pub(home: &Path) -> Result<Option<(String, String)>, String> {
+    read_credentials(home)
+}
+
+pub(crate) fn redact_text(s: &str) -> String {
+    redact_enterprise_tokens(s)
+}
+
+pub(crate) fn extra_ca_cert_path_pub() -> Option<String> {
+    extra_ca_cert_path()
+}
+
+pub(crate) fn hub_local_url_pub(hub: &Arc<Hub>) -> String {
+    hub_local_url(hub)
+}
+
+pub(crate) fn resolve_cloud_cli_pub() -> CloudCli {
+    resolve_cloud_cli()
+}
+
+/// Returns the sanitized `autolink` status object for `sh` when enabled; `None` otherwise.
+pub(crate) fn autolink_view_with(sh: &Arc<Shared>) -> Option<Value> {
+    let g = sh.st.lock().unwrap();
+    super::enterprise_autolink::view_value(&g.autolink)
+}
+
+/// The sanitized `autolink` status object; `None` where this hub does not link itself.
+pub fn autolink_view() -> Option<Value> {
+    autolink_view_with(&shared())
+}
+
+/// Called by `crate::enterprise::Enterprise` after PKCE or token sign-in so `enterprise_hub`
+/// stays in sync and this desktop links itself.
+pub async fn sync_after_signin(hub: &Arc<Hub>) {
+    sync_after_signin_with(hub, &shared()).await;
+}
+
+pub(crate) async fn sync_after_signin_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
+    if let Ok(Some((url, _))) = read_credentials(&hub.cfg.home) {
+        {
+            let mut g = sh.st.lock().unwrap();
+            g.signed_in = true;
+            g.url = url;
+            g.err.clear();
+        }
+        sh.publish(hub).await;
+        if !copy::on() && super::enterprise_autolink::enabled_for(sh) {
+            super::enterprise_autolink::ensure_started(hub, sh).await;
+        }
+    }
+}
+
+/// Called by `crate::enterprise::Enterprise` before removing `secrets/enterprise.json` on sign-out.
+pub async fn sync_before_signout(hub: &Arc<Hub>) {
+    sync_before_signout_with(hub, &shared()).await;
+}
+
+pub(crate) async fn sync_before_signout_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
+    stop_bridge(sh).await;
+    super::enterprise_autolink::unlink_and_stop(hub, sh, false).await;
+    {
+        let mut g = sh.st.lock().unwrap();
+        let cancel_tx = g.login.take().and_then(|mut l| l.cancel_tx.take());
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+        }
+        g.signed_in = false;
+        g.email.clear();
+        g.tenant_name.clear();
+        g.role.clear();
+        g.vms.clear();
+        g.vault_secrets.clear();
+        g.vm_grants.clear();
+        g.selected_vm = None;
+        g.note.clear();
+        g.err.clear();
+    }
+    sh.publish(hub).await;
+}
+
 pub fn write_credentials(home: &Path, url: &str, token: &str) -> Result<(), String> {
     let clean_url = normalize_enterprise_url(url)?;
     let tok = token.trim();
@@ -277,11 +377,17 @@ pub fn write_credentials(home: &Path, url: &str, token: &str) -> Result<(), Stri
         .mode(0o700)
         .create(&dir)
         .map_err(|e| format!("create secrets directory: {e}"))?;
-    let payload = serde_json::to_string_pretty(&CredFile {
-        url: clean_url,
-        token: tok.to_string(),
-    })
-    .map_err(|e| format!("serialize Enterprise credentials: {e}"))?;
+    let payload = {
+        let mut obj = std::fs::read_to_string(secret_path(home))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("url".into(), Value::String(clean_url));
+        obj.insert("token".into(), Value::String(tok.to_string()));
+        serde_json::to_string_pretty(&Value::Object(obj))
+            .map_err(|e| format!("serialize Enterprise credentials: {e}"))?
+    };
     let suffix = hex::encode(urandom(8));
     let tmp = dir.join(format!(".enterprise.json.tmp.{suffix}"));
     {
@@ -515,21 +621,75 @@ fn hub_local_url(hub: &Arc<Hub>) -> String {
     "http://127.0.0.1:3797".to_string()
 }
 
-fn resolve_relay_bin() -> String {
-    if let Ok(p) = std::env::var("BP_ENT_RELAY_BIN") {
-        if !p.trim().is_empty() {
-            return p.trim().to_string();
+/// The program that holds this hub's cloud tunnels, and how its commands are spelled: Backplane's own `backplane cloud ...`
+/// (native/guard/src/cloud), or, when `BP_ENT_RELAY_BIN` names one (tests, the Enterprise repo's E2E), a standalone relay client with
+/// the names it has always had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudCli {
+    pub bin: String,
+    legacy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloudCmd {
+    /// The bridge to a remote hub, with the person's sign-in.
+    Connect,
+    /// This desktop hub's own link; its events are read from stdout, one JSON object per line.
+    Link,
+    Unlink,
+}
+
+impl CloudCli {
+    /// A standalone relay client (`desktop-bridge`, `desktop-link`, `desktop-unlink`).
+    pub(crate) fn legacy(bin: impl Into<String>) -> Self {
+        Self { bin: bin.into(), legacy: true }
+    }
+    /// The words before the flags.
+    pub(crate) fn head(&self, cmd: CloudCmd) -> &'static [&'static str] {
+        match (self.legacy, cmd) {
+            (true, CloudCmd::Connect) => &["desktop-bridge"],
+            (true, CloudCmd::Link) => &["desktop-link"],
+            (true, CloudCmd::Unlink) => &["desktop-unlink"],
+            (false, CloudCmd::Connect) => &["cloud", "connect"],
+            (false, CloudCmd::Link) => &["cloud", "link", "--json"],
+            (false, CloudCmd::Unlink) => &["cloud", "unlink", "--json"],
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("bp-ent-relay");
-            if sibling.is_file() {
-                return sibling.to_string_lossy().into_owned();
+    /// The flag that names the remote hub's id.
+    pub(crate) fn vm_flag(&self) -> &'static str {
+        if self.legacy { "--vm-id" } else { "--vm" }
+    }
+}
+
+/// `backplane` for a hub at `exe`: beside it (a build tree, an unpacked archive), or at the prefix of a guarded install
+/// (`<prefix>/builds/<tag>/backplane-hub` with the guard at `<prefix>/backplane`, deploy/install.sh.in); else the one on PATH.
+pub(crate) fn backplane_bin_for(exe: Option<&std::path::Path>) -> String {
+    let name = if cfg!(windows) { "backplane.exe" } else { "backplane" };
+    if let Some(dir) = exe.and_then(|e| e.parent()) {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return sibling.to_string_lossy().into_owned();
+        }
+        if dir.parent().and_then(|b| b.file_name()).is_some_and(|n| n == "builds") {
+            if let Some(guard) = dir.parent().and_then(|b| b.parent()).map(|prefix| prefix.join(name)) {
+                if guard.is_file() {
+                    return guard.to_string_lossy().into_owned();
+                }
             }
         }
     }
-    "bp-ent-relay".to_string()
+    "backplane".to_string()
+}
+
+pub(crate) fn cloud_cli_with(relay_override: Option<&str>, exe: Option<&std::path::Path>) -> CloudCli {
+    match relay_override.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => CloudCli::legacy(p),
+        None => CloudCli { bin: backplane_bin_for(exe), legacy: false },
+    }
+}
+
+fn resolve_cloud_cli() -> CloudCli {
+    cloud_cli_with(std::env::var("BP_ENT_RELAY_BIN").ok().as_deref(), std::env::current_exe().ok().as_deref())
 }
 
 async fn refresh_account_with(url: &str, token: &str, sh: &Arc<Shared>) -> Result<(), String> {
@@ -559,6 +719,7 @@ async fn refresh_account_with(url: &str, token: &str, sh: &Arc<Shared>) -> Resul
             Some(VmSummary {
                 id,
                 name: v["name"].as_str().unwrap_or("Remote VM").to_string(),
+                kind: v["kind"].as_str().unwrap_or("").to_string(),
                 state: v["state"].as_str().unwrap_or("unknown").to_string(),
                 tunnel_state: v["tunnelState"].as_str().unwrap_or("offline").to_string(),
                 region: v["region"].as_str().unwrap_or("").to_string(),
@@ -834,6 +995,10 @@ async fn finish_pkce_callback(
             }
             let _ = refresh_account_with(&url, &tok, &sh).await;
             let _ = settings_backup::sync(&hub).await;
+            super::enterprise_autolink::ensure_started(&hub, &sh).await;
+            if let Some(ent) = crate::enterprise::get() {
+                ent.notify_external_change().await;
+            }
         }
         Ok((st, body)) => {
             let mut g = sh.st.lock().unwrap();
@@ -847,6 +1012,7 @@ async fn finish_pkce_callback(
         }
     }
     sh.publish(&hub).await;
+    hub.push_all(&json!({"t": "enterprise"}));
 }
 
 async fn stop_bridge(sh: &Arc<Shared>) {
@@ -1287,6 +1453,11 @@ pub async fn act(
             write_credentials(&hub.cfg.home, &url, tok)?;
             sh.st.lock().unwrap().note = "Connected to Backplane Enterprise.".into();
             let _ = settings_backup::sync(hub).await;
+            super::enterprise_autolink::ensure_started(hub, sh).await;
+            if let Some(ent) = crate::enterprise::get() {
+                ent.notify_external_change().await;
+            }
+            hub.push_all(&json!({"t": "enterprise"}));
             Ok(json!({}))
         }
         "enterprise-refresh" => {
@@ -1298,6 +1469,7 @@ pub async fn act(
         }
         "enterprise-logout" => {
             stop_bridge(sh).await;
+            super::enterprise_autolink::unlink_and_stop(hub, sh, false).await;
             if let Ok(Some((url, token))) = read_credentials(&hub.cfg.home) {
                 if !copy::on() {
                     let _ = api_call("POST", &format!("{url}/v1/auth/logout"), Some(&token), None).await;
@@ -1321,6 +1493,10 @@ pub async fn act(
                 g.note.clear();
                 g.err.clear();
             }
+            if let Some(ent) = crate::enterprise::get() {
+                ent.notify_external_change().await;
+            }
+            hub.push_all(&json!({"t": "enterprise"}));
             Ok(json!({}))
         }
         "enterprise-vm-connect" => {
@@ -1342,15 +1518,16 @@ pub async fn act(
 
             let peer_listen = allocate_peer_listen_for_vm(hub, &vm_id).await?;
             let local_hub = hub_local_url(hub);
-            let relay_bin = resolve_relay_bin();
+            let cli = resolve_cloud_cli();
+            let relay_bin = cli.bin.clone();
             let token_file = secret_path(&hub.cfg.home);
 
             let mut cmd = tokio_cmd(Kind::Net, &relay_bin);
+            cmd.args(cli.head(CloudCmd::Connect));
             cmd.args([
-                "desktop-bridge",
                 "--api-url",
                 &url,
-                "--vm-id",
+                cli.vm_flag(),
                 &vm_id,
                 "--token-file",
                 &token_file.to_string_lossy(),
@@ -1525,6 +1702,20 @@ pub async fn act(
             refresh_vm_secrets_with(&url, &token, &vm_id, sh).await?;
             Ok(json!({}))
         }
+        "enterprise-autolink-reconnect" if super::enterprise_autolink::enabled_for(sh) => {
+            super::enterprise_autolink::reconnect(hub, sh).await?;
+            Ok(json!({}))
+        }
+        "enterprise-autolink-unlink" if super::enterprise_autolink::enabled_for(sh) => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            if read_credentials(&hub.cfg.home)?.is_none() {
+                return Err("Sign in to Backplane Enterprise first.".into());
+            }
+            super::enterprise_autolink::unlink_and_stop(hub, sh, true).await;
+            Ok(json!({}))
+        }
         _ => Err(format!("unknown Enterprise action {action:?}")),
     }
 }
@@ -1592,22 +1783,31 @@ pub fn rows(info: &Value, draft: &dyn Fn(&str) -> String) -> Vec<Value> {
                 ],
             ));
         } else {
-            let mut sign_in_row = row(
+            let sign_in_row = row(
                 "Backplane Enterprise",
-                "Sign in to connect to isolated managed Cloud Hubs without Tailscale or open ports.",
+                "For teams: sign in to use the Cloud VMs your organization runs, with no Tailscale and no open ports. Organization SSO, another server and API tokens are under Advanced.",
                 vec![
-                    btn("Sign in with GitHub", "enterprise-login", "github", true),
+                    btn("Sign in with GitHub", "enterprise-login", "github", false),
                     btn("Sign in with Google", "enterprise-login", "google", false),
+                ],
+            );
+            r.push(sign_in_row);
+            // rarely needed: an organization's own sign-in, another server, a pasted token
+            let mut more = row(
+                "Backplane Enterprise: organization sign-in",
+                "Your organization's slug for SSO, the server's address when it is not Backplane's, or an API token.",
+                vec![
                     btn("Sign in with Org SSO", "enterprise-login", "sso", false),
                     btn("Save API token", "enterprise-token", "", false),
                 ],
             );
-            sign_in_row["fields"] = json!([
+            more["fields"] = json!([
                 field("ent_url", DEFAULT_URL, false, &ent_url),
                 field("ent_org", "Organization slug (for Enterprise SSO)", false, &ent_org),
                 field("ent_token", "Or paste API token (bpe_...)", true, ""),
             ]);
-            r.push(sign_in_row);
+            more["adv"] = json!(true);
+            r.push(more);
         }
         if let Some(err) = v["err"].as_str().filter(|s| !s.is_empty()) {
             let mut warn_row = row("Enterprise sign-in error", err, vec![]);
@@ -1645,10 +1845,56 @@ pub fn rows(info: &Value, draft: &dyn Fn(&str) -> String) -> Vec<Value> {
     ));
 
     if let Some(err) = v["err"].as_str().filter(|s| !s.is_empty()) {
-        let mut warn_row = row("Enterprise Cloud Hub error", err, vec![]);
+        let mut warn_row = row("Backplane Enterprise error", err, vec![]);
         warn_row["tone"] = json!("warn");
         r.push(warn_row);
     }
+
+    // This desktop's own link. A server that does not offer it draws no row: there is nothing for the person to do about it.
+    let autolink_id = if let Some(al) = v.get("autolink").filter(|x| x.is_object() && x["state"] != "disabled_on_server") {
+        let st = al["state"].as_str().unwrap_or("idle");
+        let name = al["machineName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("This computer");
+        let reason = al["reason"].as_str().unwrap_or("").trim();
+        let mut parts = vec![name.to_string()];
+        let status_word = match st {
+            "connected" => "linked",
+            "linking" => "linking…",
+            "reconnecting" => "reconnecting…",
+            "unlinked" => "unlinked",
+            "unlinked_by_admin" => "unlinked by your admin",
+            "auth_expired" => "sign-in expired",
+            "error" | "conflict" | "no_relay_url" => "could not link",
+            _ => "starting…",
+        };
+        parts.push(status_word.to_string());
+        // the reason explains a fault; a link that is up, coming up or switched off by the person needs none
+        if !reason.is_empty() && !matches!(st, "connected" | "linking" | "unlinked" | "unlinked_by_admin" | "idle") {
+            parts.push(reason.to_string());
+        }
+        let buttons = match st {
+            "connected" | "linking" => vec![btn("Unlink", "enterprise-autolink-unlink", "", false)],
+            "reconnecting" => vec![
+                btn("Reconnect", "enterprise-autolink-reconnect", "", true),
+                btn("Unlink", "enterprise-autolink-unlink", "", false),
+            ],
+            "unlinked" => vec![btn("Link", "enterprise-autolink-reconnect", "", true)],
+            "error" | "conflict" | "no_relay_url" | "idle" => {
+                vec![btn("Reconnect", "enterprise-autolink-reconnect", "", true)]
+            }
+            _ => Vec::new(),
+        };
+        let mut al_row = row("This computer on Backplane Enterprise", &parts.join(" · "), buttons);
+        if matches!(st, "auth_expired" | "unlinked_by_admin" | "error" | "conflict" | "no_relay_url") {
+            al_row["tone"] = json!("warn");
+        }
+        r.push(al_row);
+        al["machineId"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
 
     let bridge_vm = v["bridge"]["vmId"].as_str().unwrap_or("");
     let bridge_listen = v["bridge"]["peerListen"].as_str().unwrap_or("");
@@ -1656,50 +1902,73 @@ pub fn rows(info: &Value, draft: &dyn Fn(&str) -> String) -> Vec<Value> {
     let bridge_err = v["bridge"]["lastError"].as_str().unwrap_or("");
     let selected_vm = v["selectedVm"].as_str().unwrap_or("");
     let vms = v["vms"].as_array().cloned().unwrap_or_default();
+    let visible_vms: Vec<&Value> = vms
+        .iter()
+        .filter(|vm| {
+            let id = vm["id"].as_str().unwrap_or("");
+            autolink_id.is_empty() || id != autolink_id
+        })
+        .collect();
 
-    if vms.is_empty() {
+    if visible_vms.is_empty() {
         r.push(row(
-            "Cloud Hubs",
-            "No Cloud Hubs provisioned yet. Create one in Backplane Enterprise Admin.",
+            "Cloud VMs",
+            "Your organization has no Cloud VM yet. Create one in the Backplane Enterprise portal.",
             vec![btn("Open Enterprise portal", "open-url", v["url"].as_str().unwrap_or(DEFAULT_URL), false)],
         ));
         return r;
     }
 
-    for vm in &vms {
+    for vm in visible_vms {
         let id = vm["id"].as_str().unwrap_or("");
-        let name = vm["name"].as_str().unwrap_or("Cloud Hub");
+        let is_desktop = vm["kind"].as_str() == Some("desktop");
+        let name = vm["name"]
+            .as_str()
+            .unwrap_or(if is_desktop { "Computer" } else { "Cloud VM" });
         let state = vm["state"].as_str().unwrap_or("unknown");
         let tunnel = vm["tunnelState"].as_str().unwrap_or("offline");
         let region = vm["region"].as_str().unwrap_or("");
         let is_connected = !id.is_empty() && id == bridge_vm;
-        let mut parts = vec![format!("VM {state}"), format!("relay {tunnel}")];
+        // in plain words: how it is, then whether this computer uses it; the relay, the bridge's port and the reverse link are not the person's to read
+        let how = match (state, tunnel) {
+            ("running", "offline") | ("running", "") => "Running, not reachable right now".to_string(),
+            ("running", _) => "Running".to_string(),
+            (s, _) => { let mut c = s.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str()) }
+        };
+        let mut parts = vec![how];
         if !region.is_empty() {
             parts.push(region.to_string());
         }
-        if is_connected && !bridge_listen.is_empty() {
-            parts.push(format!("local bridge {bridge_listen}"));
-        }
         if is_connected {
-            match bridge_status {
-                "paired" => parts.push("paired over reverse link".into()),
-                "pairing" => parts.push("pairing…".into()),
-                _ => {}
-            }
+            parts.push(match bridge_status {
+                "paired" => "Connected and paired with this computer: it is in Your machines above".to_string(),
+                "pairing" => "Connecting: pairing with this computer…".to_string(),
+                _ => "Connected".to_string(),
+            });
             if !bridge_err.is_empty() {
                 parts.push(bridge_err.to_string());
             }
+        } else {
+            parts.push("Connect pairs it with this computer".to_string());
         }
+        let _ = bridge_listen;
         let mut buttons = if is_connected {
             vec![btn("Disconnect", "enterprise-vm-disconnect", id, true)]
         } else {
             vec![btn("Connect", "enterprise-vm-connect", id, true)]
         };
-        if state == "running" {
+        if !is_desktop && state == "running" {
             buttons.push(btn("Stop VM", "enterprise-vm-stop", id, false));
         }
-        buttons.push(btn("Credentials", "enterprise-vm-secrets", id, selected_vm == id));
-        r.push(row(&format!("Cloud Hub: {name}"), &parts.join(" · "), buttons));
+        if !is_desktop {
+            buttons.push(btn("Secrets", "enterprise-vm-secrets", id, selected_vm == id));
+        }
+        let row_label = if is_desktop {
+            format!("Computer: {name}")
+        } else {
+            format!("Cloud VM: {name}")
+        };
+        r.push(row(&row_label, &parts.join(" · "), buttons));
     }
 
     if !selected_vm.is_empty() {
@@ -2071,6 +2340,37 @@ mod tests {
         assert!(sh.st.lock().unwrap().bridge.is_none());
     }
 
+    #[test]
+    fn the_hub_runs_backplane_cloud_itself_and_a_named_relay_client_keeps_its_old_words() {
+        let t = crate::plat::tmp::dir("cloudcli");
+        let name = if cfg!(windows) { "backplane.exe" } else { "backplane" };
+        // a build tree or an unpacked archive: `backplane` beside the hub
+        let flat = t.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join(name), b"x").unwrap();
+        let cli = cloud_cli_with(None, Some(&flat.join("backplane-hub")));
+        assert_eq!(cli.bin, flat.join(name).to_string_lossy());
+        assert_eq!(cli.head(CloudCmd::Connect), ["cloud", "connect"]);
+        assert_eq!(cli.head(CloudCmd::Link), ["cloud", "link", "--json"]);
+        assert_eq!(cli.head(CloudCmd::Unlink), ["cloud", "unlink", "--json"]);
+        assert_eq!(cli.vm_flag(), "--vm");
+        // a guarded install: the hub in <prefix>/builds/<tag>/, the guard at <prefix>/backplane
+        let tag = t.join("prefix").join("builds").join("v1");
+        std::fs::create_dir_all(&tag).unwrap();
+        std::fs::write(t.join("prefix").join(name), b"x").unwrap();
+        assert_eq!(cloud_cli_with(Some("  "), Some(&tag.join("backplane-hub"))).bin, t.join("prefix").join(name).to_string_lossy());
+        // neither: the one on PATH; never a separate relay program
+        let bare = t.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(cloud_cli_with(None, Some(&bare.join("backplane-hub"))).bin, "backplane");
+        assert_eq!(cloud_cli_with(None, None).bin, "backplane");
+        // BP_ENT_RELAY_BIN: that program, with the words it knows
+        let old = cloud_cli_with(Some("/opt/relay-client"), Some(&flat.join("backplane-hub")));
+        assert_eq!(old, CloudCli::legacy("/opt/relay-client"));
+        assert_eq!((old.head(CloudCmd::Connect), old.head(CloudCmd::Link), old.head(CloudCmd::Unlink)), (&["desktop-bridge"][..], &["desktop-link"][..], &["desktop-unlink"][..]));
+        assert_eq!(old.vm_flag(), "--vm-id");
+    }
+
     #[tokio::test]
     async fn vm_secrets_list_grant_and_revoke_update_state() {
         let th = test_hub("secrets").await;
@@ -2131,7 +2431,8 @@ mod tests {
         assert!(!dumped.contains("boat"), "user-facing rows must not contain Boat copy: {dumped}");
         assert!(!dumped.contains("bpe_"), "rows must never leak tokens");
         assert!(in_rows.iter().any(|r| r["label"] == "Backplane Enterprise"));
-        assert!(in_rows.iter().any(|r| r["label"] == "Cloud Hub: pcb-worker"));
+        assert!(in_rows.iter().any(|r| r["label"] == "Cloud VM: pcb-worker"));
+        assert!(!dumped.contains("cloud hub") && !dumped.contains("relay") && !dumped.contains("bridge"), "the VM rows are in plain words: {dumped}");
         let grant_row = in_rows.iter().find(|r| r["label"] == "VM secret: anthropic-api-key").unwrap();
         let grant_note = grant_row["note"].as_str().unwrap();
         assert!(grant_note.contains("env ANTHROPIC_API_KEY"));
@@ -2294,8 +2595,8 @@ mod tests {
             })).unwrap()
         });
         let r = rows(&info, &|_| String::new());
-        let vm_row = r.iter().find(|row| row["label"] == "Cloud Hub: pcb-worker").unwrap();
+        let vm_row = r.iter().find(|row| row["label"] == "Cloud VM: pcb-worker").unwrap();
         let note = vm_row["note"].as_str().unwrap();
-        assert!(note.contains("paired over reverse link"), "unexpected VM row note: {note}");
+        assert_eq!(note, "Running · Connected and paired with this computer: it is in Your machines above", "plain words, no relay, bridge or port");
     }
 }

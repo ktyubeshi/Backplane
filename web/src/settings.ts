@@ -1,6 +1,6 @@
 // Grouped, searchable Web Settings modal:
 // General (Appearance: Theme & Language), Agents and tools (AI providers),
-// Connect (Devices & browser, Home machine).
+// Connect (Devices & browser, Machines).
 import { getLocale, t, trs } from "./i18n";
 import type { NoProviderNotice } from "./provider-notice";
 import {
@@ -9,11 +9,14 @@ import {
   SETTINGS_GROUPS,
   SETTINGS_PAGES,
   filterSettingsNav,
+  formatEnterpriseAutolink,
+  machinesView,
   parseBudgetUsd,
   parseQuotaStopPct,
   rankSearchItems,
   resolveTheme,
   settingRowSlug,
+  type EnterpriseAutolinkStatus,
   type SettingsGroupId,
   type SettingsPageId,
   type SettingsPageMeta,
@@ -126,6 +129,7 @@ export interface EnterpriseStatus {
   error?: string;
   backup?: { at?: number; sent?: number; restored?: number; error?: string | null } | null;
   remote_hub?: { configured?: boolean; status?: string; label?: string; url?: string } | null;
+  autolink?: EnterpriseAutolinkStatus | null;
   sync_result?: { sent?: number; restored?: number } | null;
 }
 
@@ -134,6 +138,8 @@ export interface SettingsCallbacks {
   onDevicesAct: (action: string, value: string) => Promise<void>;
   onLogout: () => Promise<void>;
   onGetHome?: () => HomeInfo | null;
+  /** The name of the machine this browser talks to (the hub's own). */
+  onGetHubName?: () => string;
   onMoveHomeHere?: () => Promise<void>;
   onGetNoProvider?: () => NoProviderNotice | null;
   onGetThemePref?: () => WebThemePref;
@@ -174,6 +180,8 @@ export interface SettingsCallbacks {
   onAccountView?: (profile: string) => Promise<unknown>;
   onAccountAct?: (params: ActParams) => Promise<unknown>;
   onSyncEnterprise?: () => Promise<EnterpriseStatus>;
+  /** This desktop hub's own link to the account: true links it again (Link, Reconnect), false unlinks it. */
+  onEnterpriseLink?: (link: boolean) => Promise<EnterpriseStatus>;
   /** Where a note went: its thread. */
   onOpenThread?: (threadId: string) => void;
 }
@@ -280,7 +288,7 @@ function pageTitle(id: SettingsPageId, fallback: string): string {
     case "devices":
       return fallback;
     case "home":
-      return t("home.machine", fallback);
+      return t("bots.machines", fallback);
   }
 }
 
@@ -735,7 +743,7 @@ export class SettingsModal {
     const limitsTitle = pageTitle("limits", "Limits & budgets");
     const providersTitle = pageTitle("providers", "AI providers");
     const devicesTitle = pageTitle("devices", "Devices & browser");
-    const homeTitle = pageTitle("home", "Home machine");
+    const homeTitle = pageTitle("home", "Machines");
     const items: SettingsSearchItem[] = [
       {
         pageId: "appearance",
@@ -849,10 +857,10 @@ export class SettingsModal {
         pageId: "home",
         pageTitle: homeTitle,
         groupLabel: connectLbl,
-        rowTitle: home?.name ? `${home.name}` : homeTitle,
-        rowDetail: "Which machine hosts your always-on hub and bots.",
+        rowTitle: t("web.machines.where", "Where Uberbot runs"),
+        rowDetail: home?.name ? `${home.name}` : t("web.machines.sub", "Where Uberbot runs, and what stays on this computer."),
         rowId: "home-machine",
-        keywords: ["boat", "move", "online", "away", "queued", "machine", "proxy", "network", "backup"],
+        keywords: ["cloud vm", "cloud", "vm", "uberbot", "always-on", "home", "boat", "move", "online", "away", "queued", "machine", "pair", "server"],
       },
     ];
     for (const r of this.devicesRows) {
@@ -1017,7 +1025,7 @@ export class SettingsModal {
     h3.textContent = pageTitle(meta.id, meta.title);
     const sub = document.createElement("div");
     sub.className = "bp-settings-pane-sub";
-    sub.textContent = meta.subtitle;
+    sub.textContent = meta.id === "home" ? t("web.machines.sub", meta.subtitle) : meta.subtitle;
     header.append(h3, sub);
     frag.appendChild(header);
 
@@ -1626,7 +1634,7 @@ export class SettingsModal {
     const { onAccountsPage: page, onAccountView: view, onAccountAct: act } = this.cb;
     if (!page || !view || !act) return null;
     if (!this.accountsPanel) {
-      this.accountsPanel = new AccountsPanel({ page, view, act });
+      this.accountsPanel = new AccountsPanel({ page, view, act, hubName: () => this.cb.onGetHubName?.() ?? "" });
       void this.accountsPanel.load();
     }
     return this.accountsPanel;
@@ -1684,7 +1692,9 @@ export class SettingsModal {
         const rhSt = st.remote_hub.status === "up" || st.remote_hub.status === "online"
           ? t("enterprise.remote.online", "Online")
           : t("enterprise.remote.configured", "Configured");
-        parts.push(`${t("enterprise.remote.label", "Cloud Hub")}: ${rhLabel} (${rhSt})`);
+        // one name for it everywhere: a Cloud VM (never "Cloud Hub: Cloud VM")
+        const vm = t("enterprise.remote.cloud.vm", "Cloud VM");
+        parts.push(rhLabel === vm ? `${vm}: ${rhSt}` : `${vm} ${rhLabel}: ${rhSt}`);
       }
       detail.textContent = parts.join(" · ");
     } else {
@@ -1694,6 +1704,28 @@ export class SettingsModal {
       );
     }
     info.appendChild(detail);
+
+    let linkView: ReturnType<typeof formatEnterpriseAutolink> = null;
+    if (st?.connected && st.autolink?.enabled === true) {
+      const view = linkView = formatEnterpriseAutolink(st.autolink, {
+        label: t("enterprise.autolink.label"),
+        thisDesktop: t("enterprise.autolink.this.desktop"),
+        connected: t("enterprise.autolink.connected"),
+        linking: t("enterprise.autolink.linking"),
+        reconnecting: t("enterprise.autolink.reconnecting"),
+        starting: t("enterprise.autolink.starting"),
+        unlinked: t("enterprise.autolink.unlinked"),
+        authExpired: t("enterprise.autolink.auth.expired"),
+        error: t("enterprise.autolink.error"),
+      });
+      if (view) {
+        const alEl = document.createElement("div");
+        alEl.className = "bp-settings-row-detail" + (view.tone === "bad" ? " bp-bad" : "");
+        alEl.setAttribute("data-testid", "enterprise-autolink-status");
+        alEl.textContent = view.text;
+        info.appendChild(alEl);
+      }
+    }
 
     if (this.enterpriseMsg) {
       const msg = document.createElement("div");
@@ -1738,6 +1770,37 @@ export class SettingsModal {
           });
       });
       btns.appendChild(syncBtn);
+      // this desktop's link: Unlink, and Link (after an unlink) or Reconnect, as the desktop app offers them
+      const linkBtn = (testid: string, label: string, link: boolean): void => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "bp-link-btn";
+        b.disabled = this.enterpriseBusy;
+        b.setAttribute("data-testid", testid);
+        b.textContent = label;
+        b.addEventListener("click", () => {
+          if (!this.cb.onEnterpriseLink || this.enterpriseBusy) return;
+          this.enterpriseBusy = true;
+          this.enterpriseMsg = null;
+          this.renderPane();
+          void this.cb.onEnterpriseLink(link)
+            .then((res) => { this.enterpriseStatus = res; })
+            .catch((e: unknown) => {
+              this.enterpriseMsg = { text: e instanceof Error ? e.message : String(e), bad: true };
+            })
+            .finally(() => {
+              this.enterpriseBusy = false;
+              if (this.openState && this.activePage === "providers") this.renderPane();
+            });
+        });
+        btns.appendChild(b);
+      };
+      if (linkView && this.cb.onEnterpriseLink) {
+        if (linkView.canReconnect) {
+          linkBtn("enterprise-autolink-reconnect", t(linkView.isUnlinked ? "enterprise.autolink.link" : "enterprise.autolink.reconnect"), true);
+        }
+        if (linkView.canUnlink) linkBtn("enterprise-autolink-unlink", t("enterprise.autolink.unlink"), false);
+      }
     } else {
       const link = document.createElement("a");
       link.className = "bp-link-btn";
@@ -2112,79 +2175,42 @@ export class SettingsModal {
     const sec = document.createElement("section");
     sec.className = "bp-settings-section";
     sec.setAttribute("data-testid", "settings-home");
+    const view = machinesView(home, this.cb.onGetHubName?.() ?? "", (key, fallback, args) => t(key, fallback, args));
 
-    if (!home) {
+    if (!view) {
       const empty = document.createElement("div");
       empty.className = "bp-settings-empty";
-      empty.textContent = "Single-hub mode — this hub is running locally without linked home machines.";
+      empty.textContent = t("web.machines.none", "This hub did not say where Uberbot runs. Update Backplane on the computer it runs on.");
       sec.appendChild(empty);
       frag.appendChild(sec);
       return;
     }
+    const el = (tag: string, cls: string, text = ""): HTMLElement => {
+      const n = document.createElement(tag);
+      n.className = cls;
+      if (text) n.textContent = text;
+      return n;
+    };
+    const pill = (text: string, tone: string): HTMLElement => el("span", `bp-status-pill ${tone || "neutral"}`, text);
+    const subhead = (text: string): HTMLElement => el("div", "bp-settings-subhead", text);
 
-    const row = document.createElement("div");
-    row.className = "bp-settings-row";
+    // where the uberbot runs: the one thing this page is for
+    sec.appendChild(subhead(t("web.machines.where", "Where Uberbot runs")));
+    const row = el("div", "bp-settings-row");
+    row.setAttribute("data-testid", "machines-where");
     this.applyRowHighlight(row, "home-machine");
-
-    const info = document.createElement("div");
-    info.className = "bp-settings-row-info";
-
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "bp-settings-row-title-wrap";
-    const title = document.createElement("span");
-    title.className = "bp-settings-row-title";
-    title.textContent = home.name || (home.kind === "boat" ? t("enterprise.remote.cloud.vm", "Cloud VM") : t("machines.self", "This machine"));
-    titleWrap.appendChild(title);
-
-    const kindPill = document.createElement("span");
-    kindPill.className = "bp-status-pill neutral";
-    // the same words as the phones' Settings (DataSettings.swift, DataViews.kt): the hub's kind `boat` is a Cloud VM to the person
-    kindPill.textContent = home.kind === "local" ? t("machines.self", "This machine") : home.kind === "boat" ? t("enterprise.remote.cloud.vm", "Cloud VM") : trs("Linked machine");
-    titleWrap.appendChild(kindPill);
-
-    const statePill = document.createElement("span");
-    let stateText = "Online";
-    let stateTone = "ok";
-    if (home.moving?.state === "moving") {
-      stateText = "Moving";
-      stateTone = "accent";
-    } else if (home.moving?.state === "failed") {
-      stateText = "Move failed";
-      stateTone = "bad";
-    } else if (!home.online) {
-      stateText = "Away";
-      stateTone = "warn";
-    }
-    statePill.className = `bp-status-pill ${stateTone}`;
-    statePill.textContent = stateText;
-    titleWrap.appendChild(statePill);
-
-    const sub = document.createElement("div");
-    sub.className = "bp-settings-row-detail";
-    if (home.moving?.state === "moving") {
-      sub.textContent = home.moving.step
-        ? t("home.moving.step", "Moving home to {to}: {step}").replace("{to}", home.moving.to).replace("{step}", home.moving.step)
-        : t("home.moving", "Moving home to {to}…").replace("{to}", home.moving.to);
-    } else if (home.moving?.state === "failed") {
-      sub.textContent = home.moving.note
-        ? t("home.move.failed.note", "Home move failed: {note}").replace("{note}", home.moving.note)
-        : t("home.move.failed", "Home move failed");
-    } else if (!home.online) {
-      sub.textContent = home.queuedCount > 0
-        ? t("home.away.queued", "Home ({name}) is away · {n} queued").replace("{name}", home.name || "home").replace("{n}", String(home.queuedCount))
-        : t("home.away", "Home ({name}) is away").replace("{name}", home.name || "home");
-    } else {
-      sub.textContent = "Your active home hub is online and serving threads and bots.";
-    }
-
+    const info = el("div", "bp-settings-row-info");
+    const titleWrap = el("div", "bp-settings-row-title-wrap");
+    titleWrap.append(el("span", "bp-settings-row-title", view.where), pill(view.kind, "neutral"), pill(view.state.text, view.state.tone));
+    const sub = el("div", "bp-settings-row-detail" + (view.detailTone === "bad" ? " bp-bad" : view.detailTone === "warn" ? " bp-warn" : ""), view.detail);
+    sub.setAttribute("data-testid", "machines-where-detail");
     info.append(titleWrap, sub);
     row.appendChild(info);
-
-    if (home.canMoveHere && this.cb.onMoveHomeHere) {
+    if (view.moveBack && this.cb.onMoveHomeHere) {
       const moveBtn = document.createElement("button");
       moveBtn.type = "button";
       moveBtn.className = "primary";
-      moveBtn.textContent = t("home.move.here", "Make this machine the home");
+      moveBtn.textContent = view.moveBack;
       moveBtn.setAttribute("data-testid", "home-move-here-btn");
       moveBtn.addEventListener("click", () => {
         moveBtn.disabled = true;
@@ -2192,8 +2218,76 @@ export class SettingsModal {
       });
       row.appendChild(moveBtn);
     }
-
     sec.appendChild(row);
+
+    const stepRow = (label: string, note: string, mark: string, tone: string): HTMLElement => {
+      const r = el("div", "bp-settings-row bp-machines-step" + (mark ? ` ${mark}` : ""));
+      const m = el("span", "bp-machines-mark", mark === "done" ? "\u2713" : mark === "todo" ? "\u25CB" : "");
+      m.setAttribute("aria-hidden", "true");
+      const i = el("div", "bp-settings-row-info");
+      const title = el("span", "bp-settings-row-title", label);
+      if (mark) title.setAttribute("aria-label", `${label} (${mark === "done" ? t("tour.done", "Done") : t("inbox.task.todo", "To do")})`);
+      i.appendChild(title);
+      if (note) i.appendChild(el("div", "bp-settings-row-detail" + (tone === "bad" ? " bp-bad" : tone === "warn" ? " bp-warn" : ""), note));
+      r.append(m, i);
+      return r;
+    };
+    // what is left to do, as the hub lists it (the same checklist the desktop and the phones show)
+    if (view.steps.length > 0) {
+      const list = el("div", "bp-machines-steps");
+      list.setAttribute("data-testid", "machines-steps");
+      const lines = (note: string): string => note.split("\n").map((l) => trs(l)).join("\n");
+      // the hub's own heading for a machine's list ("Set up cloud-vm") is the section's; without one, ours
+      if (!view.steps[0].intro) sec.appendChild(subhead(t("web.machines.steps", "Finish setting up")));
+      // a step still to do has no button here: where it is done is said right under the heading, never only at the page's end
+      const whereTo = (): HTMLElement => {
+        const n = el("div", "bp-settings-row-detail bp-machines-lead bp-machines-do", t("web.machines.do", "Do these in the Backplane desktop or phone app: Settings → Machines."));
+        n.setAttribute("data-testid", "machines-do");
+        return n;
+      };
+      const todo = view.steps.some((s) => s.mark === "todo");
+      if (!view.steps[0].intro && todo) list.appendChild(whereTo());
+      for (const s of view.steps) {
+        if (s.intro) {
+          list.appendChild(subhead(trs(s.label)));
+          if (s.note) list.appendChild(el("div", "bp-settings-row-detail bp-machines-lead", lines(s.note)));
+          if (todo) list.appendChild(whereTo());
+        } else list.appendChild(stepRow(trs(s.label), lines(s.note), s.mark, s.tone));
+      }
+      sec.appendChild(list);
+    }
+
+    // nothing linked yet: the same three steps, all still to do
+    if (view.hint) {
+      sec.appendChild(subhead(view.hint.title));
+      const lead = el("div", "bp-settings-row-detail bp-machines-lead", view.hint.detail);
+      lead.setAttribute("data-testid", "machines-hint");
+      sec.appendChild(lead);
+      const where = el("div", "bp-settings-row-detail bp-machines-lead bp-machines-do", t("web.machines.do", "Do these in the Backplane desktop or phone app: Settings → Machines."));
+      sec.appendChild(where);
+      for (const h of view.hint.steps) sec.appendChild(stepRow(h.label, h.note, "todo", ""));
+    }
+
+    if (view.machines.length > 0) {
+      sec.appendChild(subhead(t("web.machines.yours", "Your machines")));
+      for (const m of view.machines) {
+        const r = el("div", "bp-settings-row");
+        r.setAttribute("data-testid", "machines-machine");
+        const i = el("div", "bp-settings-row-info");
+        const tw = el("div", "bp-settings-row-title-wrap");
+        // (what it is, a Cloud VM or a computer, leads the hub's note: no pill saying it twice)
+        tw.appendChild(el("span", "bp-settings-row-title", m.name));
+        i.appendChild(tw);
+        if (m.note) i.appendChild(el("div", "bp-settings-row-detail bp-machines-note" + (m.tone === "bad" ? " bp-bad" : m.tone === "warn" ? " bp-warn" : ""), m.note.split("\n").map((l) => l.split(" · ").map((x) => trs(x)).join(" · ")).join("\n")));
+        r.appendChild(i);
+        sec.appendChild(r);
+      }
+    }
+
+    // (said once: when the line under a list's heading already says where, the page does not end on it again)
+    const foot = el("div", "bp-settings-footnote", sec.querySelector(".bp-machines-do") ? "" : view.footnote);
+    foot.setAttribute("data-testid", "machines-footnote");
+    sec.appendChild(foot);
     frag.appendChild(sec);
   }
 
