@@ -209,3 +209,125 @@ async fn design_step_checks_only_design_files_against_the_last_capture() {
     fs::remove_file(root.join("sub/demo.kicad_sch")).unwrap();
     assert!(!status::design_step_unchanged(cwd, "dGg".into()).await);
 }
+
+#[tokio::test]
+async fn merge_probes_match_git_in_linked_worktrees() {
+    let tmp = crate::plat::tmp::dir("merge-probes");
+    let root = tmp.join("main");
+    let wt = tmp.join("linked");
+    fs::create_dir(&root).unwrap();
+    git_at(&root, &["init", "-qb", "main"]);
+    git_at(&root, &["commit", "--allow-empty", "-qm", "main born"]);
+    git_at(&root, &["commit", "--allow-empty", "-qm", "worktree base"]);
+    git_at(
+        &root,
+        &["worktree", "add", "-qb", "topic", wt.to_str().unwrap()],
+    );
+    git_at(&wt, &["commit", "--allow-empty", "-qm", "topic tip"]);
+    git_at(&root, &["pack-refs", "--all"]);
+    git_at(&root, &["repack", "-ad"]);
+
+    let oldest = |at: &Path, name: &str| {
+        git_at(at, &["reflog", "show", "--format=%H", name])
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned()
+    };
+    let trace = tmp.join("merge-trace");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "git_read::tests::merge_probe_fixture"])
+        .env("BP_MERGE_FIXTURE", tmp.path())
+        .env("BP_MAIN_BORN", oldest(&root, "HEAD"))
+        .env("BP_TOPIC_BORN", oldest(&wt, "HEAD"))
+        .env("BP_TOPIC_TIP", git_at(&wt, &["rev-parse", "HEAD"]).trim())
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!trace.exists(), "normal merge probes launched Git");
+
+    // When HEAD has no log, Git can use the branch log. Unreadable first
+    // entries (e.g. after GC) are also left to Git's reflog walker.
+    let head_log = git_at(
+        &wt,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "logs/HEAD",
+        ],
+    );
+    fs::remove_file(head_log.trim()).unwrap();
+    assert_eq!(
+        merge::oldest_reflog_commit(wt.to_str().unwrap(), "HEAD").await,
+        Some(oldest(&wt, "HEAD"))
+    );
+    let log = root.join(".git/logs/refs/heads/topic");
+    let entries = fs::read_to_string(&log).unwrap();
+    let first = entries.lines().next().unwrap();
+    let (_, rest) = first.split_once(' ').unwrap();
+    let (_, tail) = rest.split_once(' ').unwrap();
+    fs::write(
+        &log,
+        format!("{} {} {tail}\n{entries}", "0".repeat(40), "1".repeat(40)),
+    )
+    .unwrap();
+    let name = "refs/heads/topic";
+    assert_eq!(
+        merge::oldest_reflog_commit(root.to_str().unwrap(), name).await,
+        Some(oldest(&root, name))
+    );
+
+    git_at(&root, &["branch", "refs/heads/import"]);
+    let spelled = "refs/heads/import";
+    assert_eq!(
+        merge::commit_at_ref(root.to_str().unwrap(), spelled)
+            .await
+            .as_deref(),
+        Some(
+            git_at(
+                &root,
+                &["rev-parse", "--verify", "refs/heads/import^{commit}"]
+            )
+            .trim()
+        )
+    );
+}
+
+#[tokio::test]
+async fn merge_probe_fixture() {
+    let Some(tmp) = std::env::var_os("BP_MERGE_FIXTURE") else {
+        return;
+    };
+    let (root, wt) = (Path::new(&tmp).join("main"), Path::new(&tmp).join("linked"));
+    let (root, wt) = (root.to_str().unwrap(), wt.to_str().unwrap());
+    let main_born = std::env::var("BP_MAIN_BORN").unwrap();
+    let topic_born = std::env::var("BP_TOPIC_BORN").unwrap();
+    assert_ne!(main_born, topic_born);
+    let tip = std::env::var("BP_TOPIC_TIP").unwrap();
+    for (at, name) in [(wt, "HEAD"), (root, "refs/heads/topic")] {
+        assert_eq!(merge::commit_at_ref(at, name).await.as_ref(), Some(&tip));
+        assert_eq!(
+            merge::oldest_reflog_commit(at, name).await.as_ref(),
+            Some(&topic_born)
+        );
+    }
+    assert_eq!(
+        merge::oldest_reflog_commit(root, "HEAD").await,
+        Some(main_born)
+    );
+    for name in [
+        "refs/heads/import",
+        "refs/heads/2",
+        "refs/heads/master",
+        "refs/remotes/origin/main",
+    ] {
+        assert_eq!(merge::commit_at_ref(root, name).await, None);
+    }
+}

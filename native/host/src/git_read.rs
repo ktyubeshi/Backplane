@@ -1,5 +1,6 @@
 //! Local queries run off the async executor. Git handles repository formats and
 //! index features gix cannot interpret.
+pub(crate) mod merge;
 pub mod status;
 
 use anyhow::{ensure, Context, Result};

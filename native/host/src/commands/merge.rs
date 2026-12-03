@@ -29,11 +29,8 @@ async fn tip_born(root: &str, branch: &str, wt: &str) -> Option<(String, String)
     if has_wt { places.push((wt, "HEAD".into())) }
     places.push((root, format!("refs/heads/{branch}")));
     for (cwd, r) in places {
-        let tip = git_read::revision(cwd, &format!("{r}^{{commit}}")).await;
-        let Ok(tip) = tip else { continue };
-        let log = git::run_ro(cwd, &["reflog", "show", "--format=%H", &r]).await;
-        let born = if log.code == 0 { log.out.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string() } else { String::new() };
-        if born.is_empty() { continue }
+        let Some(tip) = git_read::merge::commit_at_ref(cwd, &r).await else { continue };
+        let Some(born) = git_read::merge::oldest_reflog_commit(cwd, &r).await else { continue };
         return Some((tip, born));
     }
     None
@@ -52,7 +49,7 @@ pub async fn lane(root: &str, branch: &str, wt: &str) -> Lane {
     let Some((tip, born)) = tip_born(root, branch, wt).await else { return Lane::Empty };
     if tip == born { return Lane::Empty }
     for m in MAINS {
-        if git_read::revision(root, &format!("{m}^{{commit}}")).await.is_err() { continue }
+        if git_read::merge::commit_at_ref(root, m).await.is_none() { continue }
         if git_read::is_ancestor(root, &tip, m).await { return Lane::Landed("ancestor") }
         let c = git::run_ro(root, &["cherry", m, &tip]).await;
         if c.code == 0 && c.out.lines().any(|l| l.starts_with('-')) && !c.out.lines().any(|l| l.starts_with('+')) { return Lane::Landed("cherry-pick") }
