@@ -28,6 +28,47 @@ async fn turn(hub: &Arc<Hub>, text: &str) -> Vec<Value> {
     log_from(hub, from).await
 }
 
+/// A desktop outbox post to a project must get past the real Git probe, protect the
+/// board before the provider edits it, and deliver the reply on each turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_two_codex_messages_snapshots_the_board_before_each_reply() {
+    const MOVED: &str = "(kicad_pcb (version 20241229) (gr_text \"SW208\" (at 12 10)))\n";
+    let bin = dir("sg-cx-bin");
+    script(&bin, "codex-events", CODEX_STANDIN);
+    script(&bin, "codex", r#"#!/bin/sh
+case " $* " in
+  *" --ephemeral "*|*" --version "*) ;;
+  *) printf '(kicad_pcb (version 20241229) (gr_text "SW208" (at 12 10)))\n' > FRONT.kicad_pcb ;;
+esac
+exec sh "$(dirname "$0")/codex-events" "$@"
+"#);
+    let original = board(1);
+    let (hub, ag, _home, work) = start("sg-cx", |w| {
+        std::fs::write(w.join("FRONT.kicad_pcb"), &original).unwrap();
+        git_out(w, &["init", "-q", "-b", "main"]);
+        git_out(w, &["add", "."]);
+        git_out(w, &["commit", "-qm", "board layout"]);
+        codex_log(w)
+    }, |_| Cli::standin(&bin)).await;
+    let head = git_out(&work, &["rev-parse", "HEAD"]);
+
+    for (turn, text, before) in [(1, "Move the SW208 silkscreen", original.as_str()), (2, "Check SW208 again", MOVED)] {
+        let from = len(&hub).await;
+        let msg = format!("m-layout-{turn}");
+        let ack = rpc(&hub, "turn.start", json!({"thread":T1, "text":text, "msg":msg, "mode":"steer"})).await;
+        assert_eq!(ack["ok"], true, "{ack}");
+        let events = until(&hub, from, 60, |events| events.iter().any(|e| turn_is(e, "completed") || turn_is(e, "failed"))).await;
+        assert!(events.iter().any(|e| turn_is(e, "completed")), "turn {turn}: {events:?}");
+        assert!(events.iter().any(|e| is(e, "MessagePosted") && e["role"] == "user" && e["msg"] == msg && e["text"] == text));
+        assert!(events.iter().any(|e| is(e, "MessagePosted") && e["role"] == "assistant" && e["text"].as_str().is_some_and(|s| s.contains(text))), "{events:?}");
+        let reference = sn::snap_ref(T1, turn);
+        assert_eq!(git_out(&work, &["show", &format!("{reference}:FRONT.kicad_pcb")]), before);
+        assert_eq!(std::fs::read_to_string(work.join("FRONT.kicad_pcb")).unwrap(), MOVED);
+    }
+    assert_eq!(git_out(&work, &["rev-parse", "HEAD"]), head);
+    ag.shutdown();
+}
+
 /// The issue's scenario: a review request on a board that is not in a repository. Nothing of the person's is lost: the folder becomes a
 /// repository with the board committed first, the turn has a snapshot, the hub's own write tools refuse the review's writes, the board's
 /// loss opens an ask to restore, and Restore brings the board back as a new commit.

@@ -10,6 +10,8 @@ mod index;
 pub(crate) use process::{timed_output, within};
 #[cfg(unix)]
 pub(super) use process::wait_for_killed_group;
+#[cfg(windows)]
+pub(super) use process::spawn_windows_tree;
 
 pub const SAFE: &str = include_str!("scripts/safe.sh");
 const STEP: &str = include_str!("scripts/step.sh");
