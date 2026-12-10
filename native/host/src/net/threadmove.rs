@@ -129,6 +129,23 @@ async fn git_out(root: &Path, args: &[&str]) -> Option<std::process::Output> {
         .ok()
 }
 
+async fn capture_head(root: &Path) -> (String, String) {
+    if let Some(cwd) = root.to_str() {
+        if let Some(head) = crate::git_read::branch::short_head(cwd, true).await {
+            return head;
+        }
+    }
+    // Git's output on a detached or unborn HEAD differs for these two commands.
+    let branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let base = git_out(root, &["rev-parse", "HEAD"]).await;
+    let text = |out: Option<std::process::Output>| {
+        out.filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    (text(branch), text(base))
+}
+
 /// Capture git branch, base commit, uncommitted diff (capped to `MAX_PATCH_BYTES`), and untracked files.
 pub async fn capture_git(root: &Path) -> GitSnapshot {
     if root.as_os_str().is_empty() || !root.is_dir() {
@@ -140,16 +157,7 @@ pub async fn capture_git(root: &Path) -> GitSnapshot {
     if !rev.status.success() || String::from_utf8_lossy(&rev.stdout).trim() != "true" {
         return GitSnapshot::default();
     }
-    let branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let base_sha = git_out(root, &["rev-parse", "HEAD"])
-        .await
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let (branch, base_sha) = capture_head(root).await;
 
     let status_out = git_out(root, &["status", "--porcelain"])
         .await
@@ -1366,6 +1374,15 @@ mod tests {
         std::fs::write(dir_a.join("hello.txt"), "line 1\nline 2 edited on A\n").unwrap();
         let snap = capture_git(&dir_a).await;
         assert!(snap.is_git && snap.dirty && snap.branch == "main" && snap.patch.contains("edited on A"));
+        let tip = git_out(&dir_a, &["rev-parse", "HEAD"]).await.unwrap();
+        assert_eq!(snap.base_sha, String::from_utf8_lossy(&tip.stdout).trim());
+
+        let linked = dir_a.join("linked");
+        assert!(git_out(&dir_a, &["worktree", "add", "-q", "--detach", "linked"]).await.unwrap().status.success());
+        let nested = linked.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let detached = capture_git(&nested).await;
+        assert_eq!((detached.branch.as_str(), detached.base_sha.as_str()), ("HEAD", snap.base_sha.as_str()));
 
         // Clean Machine B -> applies cleanly
         let out = apply_or_save_patch(&dir_b, &home_b, "t-new-1", &snap).await;

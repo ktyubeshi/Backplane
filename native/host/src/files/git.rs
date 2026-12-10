@@ -277,6 +277,12 @@ pub async fn with_safe_env<F: std::future::Future>(cwd: &str, env: Vec<(String, 
 /// (refused on a copy), else as `proc_ro`.
 async fn git_safe(cwd: &str, args: &[&str], env: &[(&str, &str)], write: bool) -> Ran { git_safe_in(cwd, args, env, write, None).await }
 async fn git_safe_in(cwd: &str, args: &[&str], env: &[(&str, &str)], write: bool, stdin: Option<&[u8]>) -> Ran {
+    if matches!(args, ["symbolic-ref", "--short", "-q", "HEAD"] | ["rev-parse", "--abbrev-ref", "HEAD"])
+        && env.is_empty() && stdin.is_none() && !(write && crate::copy::on()) {
+        if let Some((branch, _)) = git_read::branch::short_head(cwd, args[0] == "rev-parse").await {
+            return Ran { code: 0, out: format!("{branch}\n") };
+        }
+    }
     let held = SAFE_HELD.try_with(|(c, e)| (c == cwd).then(|| e.clone())).ok().flatten();
     let safe = match held { Some(e) => e, None => safe_env(cwd).await };
     let mut e: Vec<(&str, &str)> = safe.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(); e.extend_from_slice(env);
@@ -314,6 +320,11 @@ pub(crate) async fn run_stdout_bytes(cwd: &str, args: &[&str]) -> Result<Vec<u8>
     if let Some(why) = write_refused(crate::copy::on(), true, "git") { return Err(why) }
     if cwd.is_empty() { return Err("No working folder: refusing to use the hub working directory".into()) }
     if crate::copy::refused("git", args) { return Err(crate::copy::refusal("git")) }
+    if let ["show", spec] = args {
+        if let Some(rel) = spec.strip_prefix("HEAD:./") {
+            if let Ok(bytes) = git_read::head_blob(cwd, rel).await { return Ok(bytes) }
+        }
+    }
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, "git");
     c.args(args).current_dir(cwd).envs(GIT_ENV.iter().copied());
     c.env("GIT_OPTIONAL_LOCKS", "0");
@@ -439,7 +450,19 @@ pub async fn step_capture(cwd: &str, thread: &str, reg: &str) -> String {
 /// Git.refs: what a file may be compared with (git dir, top, then `kind\tlabel\tcommit` lines). A pure read: killed with its future, so a
 /// caller's timeout (history.steps, #1110) leaves no git running.
 pub async fn refs(cwd: &str, thread: &str) -> String {
-    if !super::threadpath::absolute(cwd) { return String::new() } let r = sh_read(REFS, &[cwd, &b64url(thread)], "/", &[]).await; if r.code == 0 { r.out } else { String::new() } }
+    if !super::threadpath::absolute(cwd) { return String::new() }
+    let name = b64url(thread);
+    let mut args = vec![cwd, &name];
+    // Only a canonically spelled regular worktree root has this exact two-line
+    // header. Linked, nested and symlinked checkouts keep the shell's spelling.
+    let top = crate::plat::fs::script_path(std::path::Path::new(cwd));
+    if !git_read::has_repository_overrides() && !top.contains(['\n', '\r'])
+        && git_read::history_dirs(cwd).await.ok() == Some(format!("{top}/.git\n{top}\n")) {
+        args.extend(["--known-top", &top]);
+    }
+    let r = sh_read(REFS, &args, "/", &[]).await;
+    if r.code == 0 { r.out } else { String::new() }
+}
 /// Just the git dir and top lines of `refs.sh` (`history.steps` needs only those, not branches/tags/log).
 pub async fn repo_dirs(cwd: &str) -> String {
     if !super::threadpath::absolute(cwd) { return String::new() }
@@ -708,6 +731,8 @@ mod tests {
         std::fs::write(format!("{d}/b.kicad_pcb"), "(kicad_pcb 2)").unwrap();
         let s2 = step_capture(&d, "th", &reg).await; assert_eq!(s2.split('\n').nth(1).unwrap(), l[0]);
         let r = refs(&d, "th").await; assert!(r.lines().nth(0).unwrap().ends_with(".git") && r.contains("\n") );
+        let original = sh_read(REFS, &[&d, &b64url("th")], "/", &[]).await;
+        assert_eq!(r, original.out, "the chooser returns exactly the same paths and refs as Git");
         let dirs = repo_dirs(&d).await; let dl: Vec<&str> = dirs.lines().collect();
         assert_eq!(dl.len(), 2, "{dirs:?}");
         assert_eq!(dl[0], r.lines().nth(0).unwrap()); assert_eq!(dl[1], r.lines().nth(1).unwrap());
