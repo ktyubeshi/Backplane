@@ -447,20 +447,43 @@ pub async fn step_capture(cwd: &str, thread: &str, reg: &str) -> String {
     let r = sh(STEP, &[cwd, &name, reg], "/", &[]).await;
     if r.code == 0 { r.out } else { String::new() }
 }
+async fn history_section(cwd: &str, name: &str, section: &str, native: Option<String>) -> Option<String> {
+    if let Some(rows) = native { return Some(rows) }
+    let result = sh_read(REFS, &[cwd, name, section], "/", &[]).await;
+    if result.code != 0 { return None }
+    Some(result.out.strip_prefix('\0')?.strip_suffix('\0')?.to_owned())
+}
+
+async fn history_from_refs(cwd: &str, name: &str, rows: git_read::HistoryRefs) -> Option<String> {
+    // Preserve Git's spelling of linked and nested worktrees and verify discovery before
+    // mixing sources. A successful log witnesses discovery on a regular, populated root.
+    if !rows.regular_root && history_section(cwd, name, "--header", None).await? != rows.header {
+        return None;
+    }
+    let commits = if rows.head_and_base.as_deref() == Some("") {
+        // No HEAD: log cannot validate the repository. Check the common directory and
+        // absence of HEAD in one Git call (including on a freshly initialized worktree).
+        history_section(cwd, name, "--unborn", None).await?
+    } else {
+        history_section(cwd, name, "--commits", None).await?
+    };
+    let mut out = rows.header;
+    out.push_str(&history_section(cwd, name, "--head-and-base", rows.head_and_base).await?);
+    out.push_str(&history_section(cwd, name, "--labels", rows.labels).await?);
+    out.push_str(&commits);
+    out.push_str(&history_section(cwd, name, "--checkpoints", rows.checkpoints).await?);
+    Some(out)
+}
+
 /// Git.refs: what a file may be compared with (git dir, top, then `kind\tlabel\tcommit` lines). A pure read: killed with its future, so a
 /// caller's timeout (history.steps, #1110) leaves no git running.
 pub async fn refs(cwd: &str, thread: &str) -> String {
     if !super::threadpath::absolute(cwd) { return String::new() }
     let name = b64url(thread);
-    let mut args = vec![cwd, &name];
-    // Only a canonically spelled regular worktree root has this exact two-line
-    // header. Linked, nested and symlinked checkouts keep the shell's spelling.
-    let top = crate::plat::fs::script_path(std::path::Path::new(cwd));
-    if !git_read::has_repository_overrides() && !top.contains(['\n', '\r'])
-        && git_read::history_dirs(cwd).await.ok() == Some(format!("{top}/.git\n{top}\n")) {
-        args.extend(["--known-top", &top]);
+    if let Some(rows) = git_read::history_refs(cwd, &name).await {
+        if let Some(out) = history_from_refs(cwd, &name, rows).await { return out }
     }
-    let r = sh_read(REFS, &args, "/", &[]).await;
+    let r = sh_read(REFS, &[cwd, &name], "/", &[]).await;
     if r.code == 0 { r.out } else { String::new() }
 }
 /// Just the git dir and top lines of `refs.sh` (`history.steps` needs only those, not branches/tags/log).
@@ -719,6 +742,32 @@ mod tests {
         }
         let s = step_capture(&real, "th-real", &reg).await; assert_eq!(s.split('\n').nth(3), Some(real.as_str()), "the real path stays the real path");
     }
+    #[tokio::test] async fn history_picker_matches_git_at_the_root_and_in_a_linked_worktree() {
+        let dir = tmp("chooser-root");
+        let linked = tmp("chooser-linked");
+        let thread = "history test";
+        let name = b64url(thread);
+        let original = |cwd: String| {
+            let name = name.clone();
+            async move { sh_read(REFS, &[&cwd, &name], "/", &[]).await.out }
+        };
+        assert_eq!(g(&dir, &["init", "-qb", "main"]).await.code, 0);
+        assert_eq!(refs(&dir, thread).await, original(dir.to_string()).await); // unborn
+        std::fs::create_dir(Path::new(&*dir).join("board")).unwrap();
+        std::fs::write(Path::new(&*dir).join("board/test.kicad_pcb"), "pcb").unwrap();
+        assert_eq!(g(&dir, &["add", "."]).await.code, 0);
+        assert_eq!(g(&dir, &["commit", "-qm", "initial board"]).await.code, 0);
+        assert_eq!(g(&dir, &["tag", "main"]).await.code, 0); // Git chooses the ambiguous short labels
+        assert_eq!(g(&dir, &["worktree", "add", "-q", "--detach", &linked, "HEAD"]).await.code, 0);
+        for cwd in [dir.to_string(), linked.to_string(), format!("{linked}/board")] {
+            let actual = refs(&cwd, thread).await;
+            assert!(actual.contains("initial board") && actual.contains("tag\t"));
+            assert_eq!(actual, original(cwd).await);
+        }
+        assert_eq!(g(&dir, &["config", "core.fileMode", "invalid"]).await.code, 0);
+        assert_eq!(refs(&dir, thread).await, original(dir.to_string()).await);
+    }
+
     #[tokio::test] async fn steps_refs_and_show() {
         let d = tmp("step"); let home = tmp("stephome"); let reg = format!("{home}/history.trusted");
         g(&d, &["init", "-q"]).await;
