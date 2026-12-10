@@ -1,6 +1,8 @@
 //! Local queries run off the async executor. Git handles repository formats and
 //! index features gix cannot interpret.
 pub(crate) mod branch;
+mod history_base;
+mod history_refs;
 pub(crate) mod merge;
 pub mod status;
 
@@ -126,6 +128,39 @@ pub async fn history_dirs(cwd: &str) -> Result<String, String> {
         ))
     })
     .await
+}
+
+/// Sections of the history chooser that Git can also render with refs.sh.
+pub(crate) struct HistoryRefs {
+    pub header: String,
+    pub regular_root: bool,
+    pub head_and_base: Option<String>,
+    pub labels: Option<String>,
+    pub checkpoints: Option<String>,
+}
+
+pub(crate) async fn history_refs(cwd: &str, name: &str) -> Option<HistoryRefs> {
+    // The original shell uses `cd` when it spells the Git directory.
+    if has_repository_overrides() || std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let opened = crate::plat::fs::script_path(Path::new(cwd));
+    let name = name.to_owned();
+    query(cwd, move |repo, real| {
+        let root = checkout(repo, real)?;
+        ensure!(!root.join(".git").is_symlink(), "keep Git's directory spelling");
+        let top = crate::plat::fs::script_path(root);
+        let common = crate::plat::fs::script_path(&crate::plat::fs::canonicalize(repo.common_dir())?);
+        ensure!(repo.namespace().is_none() && crate::plat::fs::script_path(real) == opened
+            && !opened.contains(['\r', '\n']) && !common.contains(['\r', '\n']), "use Git's repository paths");
+        Ok(HistoryRefs {
+            regular_root: top == opened && common == format!("{top}/.git"),
+            header: format!("{common}\n{top}\n"),
+            head_and_base: history_base::head_and_base(repo).ok(),
+            labels: history_refs::labels(repo).ok(),
+            checkpoints: history_refs::checkpoints(repo, &name).ok(),
+        })
+    }).await.ok()
 }
 
 pub async fn git_dir(cwd: &str) -> Result<String, String> {
