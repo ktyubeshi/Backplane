@@ -331,3 +331,39 @@ async fn merge_probe_fixture() {
         assert_eq!(merge::commit_at_ref(root, name).await, None);
     }
 }
+
+#[tokio::test]
+async fn explorer_head_blob_matches_git_show_from_a_linked_worktree_subdirectory() {
+    let temp = crate::plat::tmp::dir("explorer-head-blob");
+    let root = temp.join("repo");
+    let wt = temp.join("linked");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    git_at(&root, &["init", "-q"]);
+    let filename = "日本語 data.bin";
+    let saved = b"\0original\r\n\xff";
+    fs::write(root.join("sub").join(filename), saved).unwrap();
+    fs::write(root.join(filename), b"root file").unwrap();
+    git_at(&root, &["add", "."]);
+    git_at(&root, &["commit", "-qm", "baseline"]);
+    git_at(&root, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
+    let sub = wt.join("sub");
+    fs::write(sub.join(filename), b"working copy").unwrap();
+    let spec = format!("HEAD:./{filename}");
+    let git = Command::new("git").args(["show", &spec]).current_dir(&sub).output().unwrap();
+    assert!(git.status.success());
+    assert_eq!(git.stdout, saved);
+    assert_eq!(head_blob(sub.to_str().unwrap(), filename).await.unwrap(), git.stdout);
+
+    // A tree has formatted output; a missing path has Git's original diagnostic.
+    for rel in ["sub", "missing"] {
+        let spec = format!("HEAD:./{rel}");
+        assert!(head_blob(wt.to_str().unwrap(), rel).await.is_err());
+        let git = Command::new("git").args(["show", &spec]).current_dir(&wt).output().unwrap();
+        let result = crate::files::git::run_stdout_bytes(wt.to_str().unwrap(), &["show", &spec]).await;
+        if git.status.success() {
+            assert_eq!(result.unwrap(), git.stdout);
+        } else {
+            assert_eq!(result.unwrap_err(), String::from_utf8_lossy(&git.stderr).trim());
+        }
+    }
+}

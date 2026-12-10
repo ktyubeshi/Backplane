@@ -1,5 +1,6 @@
 //! Local queries run off the async executor. Git handles repository formats and
 //! index features gix cannot interpret.
+pub(crate) mod branch;
 pub(crate) mod merge;
 pub mod status;
 
@@ -58,6 +59,16 @@ async fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
     } else {
         Err(r.out)
     }
+}
+
+/// Unusual environment overrides can change discovery and object or config lookup
+/// between the hub's in-process reader and its Git subprocess.
+pub(crate) fn has_repository_overrides() -> bool {
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG_COUNT",
+     "GIT_CONFIG_PARAMETERS", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE",
+     "GIT_NO_REPLACE_OBJECTS"]
+        .iter().any(|key| std::env::var_os(key).is_some())
 }
 
 fn checkout<'a>(repo: &'a Repository, cwd: &Path) -> Result<&'a Path> {
@@ -220,6 +231,32 @@ pub async fn object_header(cwd: &str, spec: &str) -> Option<ObjectHeader> {
         kind: gix::object::Kind::from_bytes(kind.as_bytes()).ok()?,
         size,
     })
+}
+
+/// Raw bytes for the explorer's `git show HEAD:./path` in a regular checkout.
+pub(super) async fn head_blob(cwd: &str, rel: &str) -> Result<Vec<u8>, String> {
+    if has_repository_overrides() { return Err("custom Git environment".into()) }
+    let rel = rel.to_owned();
+    query(cwd, move |repo, cwd| {
+        ensure!(repo.namespace().is_none(), "namespaced HEAD");
+        ensure!(repo.objects.store_ref().replacements().next().is_none(), "replacement objects");
+        ensure!(
+            !rel.contains('\\') && rel.split('/').all(|part| !matches!(part, "" | "." | "..")),
+            "path requires Git normalization"
+        );
+        // On Unix the whole revision argument can also name a file, which Git rejects.
+        #[cfg(unix)]
+        ensure!(
+            matches!(cwd.join(format!("HEAD:./{rel}")).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "ambiguous revision and path"
+        );
+        let top = checkout(repo, cwd)?;
+        let path = cwd.strip_prefix(top)?.join(rel);
+        let tree = repo.head_tree()?;
+        let entry = tree.lookup_entry_by_path(path)?.context("path absent from HEAD")?;
+        Ok(entry.object()?.try_into_blob()?.take_data())
+    })
+    .await
 }
 
 pub async fn config_bool(cwd: &str, key: &'static str) -> bool {
