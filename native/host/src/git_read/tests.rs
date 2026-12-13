@@ -110,7 +110,7 @@ async fn read_fixture_without_git() {
     );
     assert_eq!(
         status::porcelain(&cwd).await.unwrap(),
-        "## HEAD (no branch)\n D sub/binary file\n?? sub/new file\n"
+        "## HEAD (no branch)\n D \"sub/binary file\"\n?? \"sub/new file\"\n"
     );
 }
 
@@ -145,6 +145,10 @@ async fn status_matches_git_with_index_worktree_and_upstream_changes() {
     git_at(&tmp, &["add", "tracked"]);
     fs::write(tmp.join("tracked"), "three").unwrap();
     fs::write(tmp.join("未追跡"), "untracked").unwrap();
+    fs::create_dir(tmp.join("board files")).unwrap();
+    fs::write(tmp.join("board files/layout"), "staged").unwrap();
+    git_at(&tmp, &["add", "board files/layout"]);
+    fs::write(tmp.join("new file"), "untracked").unwrap();
     compare(cwd).await;
     git_at(&tmp, &["update-ref", "-d", "refs/remotes/origin/main"]);
     compare(cwd).await;

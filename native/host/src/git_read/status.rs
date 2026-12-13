@@ -34,7 +34,8 @@ impl Changes {
                     .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\\')),
                 "path requires quoting"
             );
-            out.push_str(&format!("{x}{y} {path}\n"));
+            let quote = if path.contains(' ') { "\"" } else { "" };
+            out.push_str(&format!("{x}{y} {quote}{path}{quote}\n"));
         }
         Ok(out)
     }
